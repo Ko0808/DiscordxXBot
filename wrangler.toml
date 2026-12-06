@@ -3,7 +3,7 @@ main = "worker/index.js"
 compatibility_date = "2026-10-01"
 
 # D1作成後に database_id を設定してください。
-[[d1_databases]]
+[[45e4d673-d1b4-4e35-a498-34146074cda5]]
 binding = "DB"
 database_name = "discord-x-bot"
 database_id = "REPLACE_WITH_DATABASE_ID"

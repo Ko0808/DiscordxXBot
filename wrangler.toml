@@ -1,0 +1,9 @@
+name = "discord-x-bot"
+main = "worker/index.js"
+compatibility_date = "2026-10-01"
+
+# D1作成後に database_id を設定してください。
+[[d1_databases]]
+binding = "DB"
+database_name = "discord-x-bot"
+database_id = "REPLACE_WITH_DATABASE_ID"

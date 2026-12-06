@@ -61,7 +61,17 @@ async function bufferPost(post, env, assets) {
   return data.data.createPost.post.id;
 }
 async function editMessage(interaction, payload) {
-  await fetch(`https://discord.com/api/v10/webhooks/${interaction.application_id}/${interaction.token}/messages/@original`, { method: 'PATCH', headers: { 'content-type': 'application/json', 'user-agent': 'DiscordBot (https://github.com/Ko0808/DiscordxXBot, 0.1.0)' }, body: JSON.stringify({ ...payload, allowed_mentions: { parse: [] } }) });
+  const result = await fetch(`https://discord.com/api/v10/webhooks/${interaction.application_id}/${interaction.token}/messages/@original`, { method: 'PATCH', headers: { 'content-type': 'application/json', 'user-agent': 'DiscordBot (https://github.com/Ko0808/DiscordxXBot, 0.1.0)' }, body: JSON.stringify({ ...payload, allowed_mentions: { parse: [] } }) });
+  if (!result.ok) throw Error(`Discord message update failed: HTTP ${result.status}`);
+}
+async function handleDecision(interaction, env, id, status, imageUrl) {
+  const changed = await env.DB.prepare("UPDATE posts SET status = ? WHERE id = ? AND status = 'pending' RETURNING id, account, content").bind(status, id).first();
+  if (!changed) return;
+  if (status === 'rejected') {
+    await editMessage(interaction, { content: `↩️ 差し戻しました。\n\n${changed.content}`, components: [] });
+    return;
+  }
+  await processApproval(interaction, changed, env, imageUrl);
 }
 async function processApproval(interaction, post, env, imageUrl) {
   const assets = [];
@@ -111,9 +121,27 @@ export default { async fetch(request, env, ctx) {
       if (!env.BUFFER_ORGANIZATION_ID) return response(ephemeral('画像投稿のBuffer設定が未完了です。'));
     }
     const id = i.id;
-    try { await env.DB.prepare('INSERT INTO posts (id, account, content, status, author_id) VALUES (?, ?, ?, ?, ?)').bind(id, opts.投稿先, content, 'pending', i.member.user.id).run(); }
-    catch { return response(ephemeral('申請を保存できませんでした。')); }
-    return response({ type: 4, data: { content: `📝 投稿申請｜${opts.投稿先 === 'main' ? 'メイン' : 'サブ'}\n申請者: <@${i.member.user.id}>\n\n${content}`, embeds: imageUrl ? [{ title: IMAGE_LABEL, image: { url: imageUrl } }] : [], allowed_mentions: { parse: [] }, components: [{ type: 1, components: [{ type: 2, style: 3, label: '承認して予約', custom_id: `approve:${id}${imageUrl ? ':image' : ''}` }, { type: 2, style: 4, label: '差し戻し', custom_id: `reject:${id}` }] }] } });
+    const saveAndRespond = async () => {
+      try {
+        await env.DB.prepare('INSERT INTO posts (id, account, content, status, author_id) VALUES (?, ?, ?, ?, ?)').bind(id, opts.投稿先, content, 'pending', i.member.user.id).run();
+      } catch (error) {
+        console.error('Post submission save failed', id, error.message);
+        await editMessage(i, { content: '申請を保存できませんでした。' });
+        return;
+      }
+      await editMessage(i, {
+        content: `📝 投稿申請｜${opts.投稿先 === 'main' ? 'メイン' : 'サブ'}\n申請者: <@${i.member.user.id}>\n\n${content}`,
+        embeds: imageUrl ? [{ title: IMAGE_LABEL, image: { url: imageUrl } }] : [],
+        components: [{ type: 1, components: [
+          { type: 2, style: 3, label: '承認して予約', custom_id: `approve:${id}${imageUrl ? ':image' : ''}` },
+          { type: 2, style: 4, label: '差し戻し', custom_id: `reject:${id}` }
+        ] }]
+      });
+    };
+    ctx.waitUntil(saveAndRespond().catch(error => {
+      console.error('Post submission response failed', id, error.message);
+    }));
+    return response({ type: 5 });
   }
   if (i.type === 3) {
     const match = /^(approve|reject):(\d+)(:image)?$/.exec(i.data?.custom_id || '');
@@ -125,11 +153,10 @@ export default { async fetch(request, env, ctx) {
     if (status === 'processing' && match[3] && (!imageUrl || !env.BUFFER_ORGANIZATION_ID || !env.BUFFER_API_KEY)) {
       return response(ephemeral('画像またはBufferの画像投稿設定を確認してください。'));
     }
-    const changed = await env.DB.prepare("UPDATE posts SET status = ? WHERE id = ? AND status = 'pending' RETURNING id, account, content").bind(status, match[2]).first();
-    if (!changed) return response(ephemeral('この申請はすでに処理されています。'));
-    if (status === 'rejected') return response({ type: 7, data: { content: `↩️ 差し戻しました。\n\n${changed.content}`, components: [], allowed_mentions: { parse: [] } } });
-    ctx.waitUntil(processApproval(i, changed, env, match[3] ? imageUrl : null));
-    return response({ type: 7, data: { content: `⏳ Bufferに登録しています。\n\n${changed.content}`, components: [], allowed_mentions: { parse: [] } } });
+    ctx.waitUntil(handleDecision(i, env, match[2], status, match[3] ? imageUrl : null).catch(error => {
+      console.error('Post decision failed', match[2], error.message);
+    }));
+    return response({ type: 6 });
   }
   return response(ephemeral('対応していない操作です。'));
 } };

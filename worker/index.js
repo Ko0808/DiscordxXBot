@@ -1,3 +1,45 @@
+import twitterText from 'twitter-text';
+
+const X_POST_LIMIT = 280;
+const MAX_IMAGE_BYTES = 5_000_000;
+const IMAGE_LABEL = '投稿申請の添付画像';
+const IMAGE_TYPES = { 'image/jpeg': 'jpg', 'image/png': 'png' };
+
+function discordImageUrl(value) {
+  try {
+    const url = new URL(value);
+    if (url.origin === 'https://cdn.discordapp.com' && /^\/attachments\/\d+\/\d+\/[^/]+$/.test(url.pathname)) return url.href;
+  } catch { /* Invalid attachment URL. */ }
+  return null;
+}
+
+async function uploadImage(url, env) {
+  const image = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(8000) });
+  const extension = IMAGE_TYPES[image.headers.get('content-type')];
+  const size = Number(image.headers.get('content-length'));
+  if (!image.ok || !extension || !Number.isInteger(size) || size < 1 || size > MAX_IMAGE_BYTES) {
+    await image.body?.cancel();
+    throw Error('画像を取得できませんでした。添付し直してください。');
+  }
+  const bytes = await image.arrayBuffer();
+  if (bytes.byteLength !== size) throw Error('画像のサイズが一致しません');
+  const uploaded = await fetch('https://uploads.buffer.com/uploads', {
+    method: 'POST',
+    redirect: 'error',
+    signal: AbortSignal.timeout(12000),
+    headers: {
+      authorization: `Bearer ${env.BUFFER_API_KEY}`,
+      'Tus-Resumable': '1.0.0',
+      'Content-Type': 'application/offset+octet-stream',
+      'Upload-Length': String(bytes.byteLength),
+      'Upload-Metadata': `filename ${btoa('image.' + extension)},organizationId ${btoa(env.BUFFER_ORGANIZATION_ID)}`
+    },
+    body: bytes
+  });
+  const asset = await uploaded.json();
+  if (!uploaded.ok || asset.status !== 'ready' || asset.type !== 'image' || !asset.id) throw Error('Bufferへの画像アップロードに失敗しました');
+  return asset.id;
+}
 const response = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json' } });
 const ephemeral = content => ({ type: 4, data: { content, flags: 64, allowed_mentions: { parse: [] } } });
 function hex(value) { if (!value || !/^(?:[\da-f]{2})+$/i.test(value)) throw Error('invalid hex'); return Uint8Array.from(value.match(/../g), v => parseInt(v, 16)); }
@@ -10,21 +52,31 @@ async function verified(request, raw, publicKey) {
     return crypto.subtle.verify('Ed25519', key, hex(signature), new TextEncoder().encode(timestamp + raw));
   } catch { return false; }
 }
-async function bufferPost(post, env) {
+async function bufferPost(post, env, assets) {
   const channel = post.account === 'main' ? env.BUFFER_MAIN_CHANNEL_ID : env.BUFFER_SUB_CHANNEL_ID;
   if (!env.BUFFER_API_KEY || !channel) throw Error('Bufferの設定が不足しています');
-  const result = await fetch('https://api.buffer.com', { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${env.BUFFER_API_KEY}` }, body: JSON.stringify({ query: 'mutation Create($input: CreatePostInput!) { createPost(input: $input) { __typename ... on PostActionSuccess { post { id } } ... on MutationError { message } } }', variables: { input: { text: post.content, channelId: channel, schedulingType: 'automatic', mode: 'addToQueue' } } }) });
+  const result = await fetch('https://api.buffer.com', { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${env.BUFFER_API_KEY}` }, body: JSON.stringify({ query: 'mutation Create($input: CreatePostInput!) { createPost(input: $input) { __typename ... on PostActionSuccess { post { id } } ... on MutationError { message } } }', variables: { input: { text: post.content, channelId: channel, schedulingType: 'automatic', mode: 'addToQueue', assets } } }) });
   const data = await result.json();
   if (!result.ok || data.errors || data.data?.createPost?.__typename !== 'PostActionSuccess') throw Error(data.errors?.[0]?.message || data.data?.createPost?.message || 'Bufferから不明な応答');
   return data.data.createPost.post.id;
 }
 async function editMessage(interaction, payload) {
-  await fetch(`https://discord.com/api/v10/webhooks/${interaction.application_id}/${interaction.token}/messages/@original`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...payload, allowed_mentions: { parse: [] } }) });
+  await fetch(`https://discord.com/api/v10/webhooks/${interaction.application_id}/${interaction.token}/messages/@original`, { method: 'PATCH', headers: { 'content-type': 'application/json', 'user-agent': 'DiscordBot (https://github.com/Ko0808/DiscordxXBot, 0.1.0)' }, body: JSON.stringify({ ...payload, allowed_mentions: { parse: [] } }) });
 }
-async function processApproval(interaction, post, env) {
+async function processApproval(interaction, post, env, imageUrl) {
+  const assets = [];
+  if (imageUrl) {
+    try {
+      assets.push({ image: { id: await uploadImage(imageUrl, env) } });
+    } catch {
+      await env.DB.prepare("UPDATE posts SET status = 'rejected' WHERE id = ?").bind(post.id).run();
+      await editMessage(interaction, { content: `⚠️ 画像を送れなかったため予約していません。画像とBufferの設定を確認し、再申請してください。\n\n${post.content}`, components: [] });
+      return;
+    }
+  }
   let id;
   try {
-    id = await bufferPost(post, env);
+    id = await bufferPost(post, env, assets);
     await env.DB.prepare("UPDATE posts SET status = 'queued', buffer_id = ? WHERE id = ?").bind(id, post.id).run();
   } catch (error) {
     await env.DB.prepare("UPDATE posts SET status = 'unknown', error = ? WHERE id = ?").bind(String(error.message).slice(0, 500), post.id).run();
@@ -43,20 +95,40 @@ export default { async fetch(request, env, ctx) {
   if (i.type === 2 && i.data?.name === '投稿申請') {
     const opts = Object.fromEntries((i.data.options || []).map(o => [o.name, o.value]));
     if (!['main', 'sub'].includes(opts.投稿先) || typeof opts.本文 !== 'string' || !opts.本文.trim() || opts.本文.length > 1500) return response(ephemeral('投稿先と本文を確認してください。本文は1500文字以内です。'));
+    const content = opts.本文.trim();
+    const { weightedLength, valid } = twitterText.parseTweet(content);
+    if (weightedLength > X_POST_LIMIT) {
+      return response(ephemeral(`Xの文字数上限を ${weightedLength - X_POST_LIMIT} 文字超えています（${weightedLength} / ${X_POST_LIMIT}）。本文を短くして再申請してください。`));
+    }
+    if (!valid) return response(ephemeral('Xで使用できない文字が含まれています。本文を修正して再申請してください。'));
+    let imageUrl;
+    if (opts.画像 !== undefined) {
+      const image = i.data.resolved?.attachments?.[opts.画像];
+      imageUrl = discordImageUrl(image?.url);
+      if (!imageUrl || !Object.hasOwn(IMAGE_TYPES, image?.content_type) || !Number.isInteger(image?.size) || image.size < 1 || image.size > MAX_IMAGE_BYTES) {
+        return response(ephemeral('画像は5 MB以下のJPEGまたはPNGを指定してください。'));
+      }
+      if (!env.BUFFER_ORGANIZATION_ID) return response(ephemeral('画像投稿のBuffer設定が未完了です。'));
+    }
     const id = i.id;
-    try { await env.DB.prepare('INSERT INTO posts (id, account, content, status, author_id) VALUES (?, ?, ?, ?, ?)').bind(id, opts.投稿先, opts.本文.trim(), 'pending', i.member.user.id).run(); }
+    try { await env.DB.prepare('INSERT INTO posts (id, account, content, status, author_id) VALUES (?, ?, ?, ?, ?)').bind(id, opts.投稿先, content, 'pending', i.member.user.id).run(); }
     catch { return response(ephemeral('申請を保存できませんでした。')); }
-    return response({ type: 4, data: { content: `📝 投稿申請｜${opts.投稿先 === 'main' ? 'メイン' : 'サブ'}\n申請者: <@${i.member.user.id}>\n\n${opts.本文.trim()}`, allowed_mentions: { parse: [] }, components: [{ type: 1, components: [{ type: 2, style: 3, label: '承認して予約', custom_id: `approve:${id}` }, { type: 2, style: 4, label: '差し戻し', custom_id: `reject:${id}` }] }] } });
+    return response({ type: 4, data: { content: `📝 投稿申請｜${opts.投稿先 === 'main' ? 'メイン' : 'サブ'}\n申請者: <@${i.member.user.id}>\n\n${content}`, embeds: imageUrl ? [{ title: IMAGE_LABEL, image: { url: imageUrl } }] : [], allowed_mentions: { parse: [] }, components: [{ type: 1, components: [{ type: 2, style: 3, label: '承認して予約', custom_id: `approve:${id}${imageUrl ? ':image' : ''}` }, { type: 2, style: 4, label: '差し戻し', custom_id: `reject:${id}` }] }] } });
   }
   if (i.type === 3) {
-    const match = /^(approve|reject):(\d+)$/.exec(i.data?.custom_id || '');
+    const match = /^(approve|reject):(\d+)(:image)?$/.exec(i.data?.custom_id || '');
     if (!match) return response(ephemeral('不明な操作です。'));
     if (!env.DISCORD_APPROVER_ROLE_ID || !i.member?.roles?.includes(env.DISCORD_APPROVER_ROLE_ID)) return response(ephemeral('承認担当ロールが必要です。'));
     const status = match[1] === 'approve' ? 'processing' : 'rejected';
+    const preview = i.message?.embeds?.find(embed => embed.title === IMAGE_LABEL && embed.type === 'rich');
+    const imageUrl = discordImageUrl(preview?.image?.url);
+    if (status === 'processing' && match[3] && (!imageUrl || !env.BUFFER_ORGANIZATION_ID || !env.BUFFER_API_KEY)) {
+      return response(ephemeral('画像またはBufferの画像投稿設定を確認してください。'));
+    }
     const changed = await env.DB.prepare("UPDATE posts SET status = ? WHERE id = ? AND status = 'pending' RETURNING id, account, content").bind(status, match[2]).first();
     if (!changed) return response(ephemeral('この申請はすでに処理されています。'));
     if (status === 'rejected') return response({ type: 7, data: { content: `↩️ 差し戻しました。\n\n${changed.content}`, components: [], allowed_mentions: { parse: [] } } });
-    ctx.waitUntil(processApproval(i, changed, env));
+    ctx.waitUntil(processApproval(i, changed, env, match[3] ? imageUrl : null));
     return response({ type: 7, data: { content: `⏳ Bufferに登録しています。\n\n${changed.content}`, components: [], allowed_mentions: { parse: [] } } });
   }
   return response(ephemeral('対応していない操作です。'));

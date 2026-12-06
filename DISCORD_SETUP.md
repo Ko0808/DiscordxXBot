@@ -16,8 +16,10 @@ Wranglerを用意しCloudflareにログインした後、`npx wrangler d1 create
 
 WorkerのSecretsとして `DISCORD_PUBLIC_KEY`, `DISCORD_GUILD_ID`, `DISCORD_APPROVER_ROLE_ID`, `BUFFER_API_KEY`, `BUFFER_MAIN_CHANNEL_ID`, `BUFFER_SUB_CHANNEL_ID` を設定します（`npx wrangler secret put 名前`）。未使用の投稿先のChannel IDは省略できます。デプロイ後、DiscordアプリのInteractions Endpoint URLに `https://<workerのURL>/interactions` を設定します。
 
-`worker/commands.json` の内容をDiscordの `PUT /applications/{application.id}/guilds/{guild.id}/commands` にBot認証で登録します。既存のギルドコマンドを置き換えるAPIなので、既存コマンドがあるアプリではそのまま使わないでください。
+PowerShellで `powershell -ExecutionPolicy Bypass -File .\scripts\register-command.ps1` を実行し、Application ID、サーバーID、Bot Tokenを入力します。トークンの入力は画面に表示されません。このスクリプトは `/投稿申請` を個別に登録・更新し、他のコマンドを一括置換しません。
 
 ## 現在の制限
 
-テキストのみ。画像、通常メッセージ・リアクションの監視、文字数の正式判定、任意の日時指定、テンプレート、イベント連動は未対応です。承認後の送信結果が不明な場合は重複防止のため自動再送せず、Bufferでの確認を求めます。WorkersやD1の設定、登録方法、実際のサービス条件は接続試験時に確認します。
+画像付き申請を使うには、Workerに `BUFFER_ORGANIZATION_ID` を設定し、既存の投稿権限に加えて `assets:write` を持つBuffer APIキーを使います。Worker更新後にコマンド登録スクリプトを再実行すると、任意の画像欄が表示されます。JPEGまたはPNGを1枚、5 MBまで添付できます。Discordの添付URLには有効期限があるため、承認時に取得できない場合は画像を添付し直して申請してください。
+
+通常メッセージ・リアクションの監視、任意の日時指定、テンプレート、イベント連動は未対応です。承認後の送信結果が不明な場合は重複防止のため自動再送せず、Bufferでの確認を求めます。

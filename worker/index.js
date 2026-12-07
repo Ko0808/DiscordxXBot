@@ -4,18 +4,34 @@ const X_POST_LIMIT = 280;
 const MAX_IMAGE_BYTES = 5_000_000;
 const IMAGE_LABEL = '投稿申請の添付画像';
 const IMAGE_TYPES = { 'image/jpeg': 'jpg', 'image/png': 'png' };
+const DISCORD_ATTACHMENT_ORIGINS = new Set(['https://cdn.discordapp.com', 'https://media.discordapp.net']);
 
 function discordImageUrl(value) {
   try {
     const url = new URL(value);
-    if (url.origin === 'https://cdn.discordapp.com' && /^\/attachments\/\d+\/\d+\/[^/]+$/.test(url.pathname)) return url.href;
+    if (DISCORD_ATTACHMENT_ORIGINS.has(url.origin) && /^\/(?:ephemeral-)?attachments\/\d+\/\d+\/[^/]+$/.test(url.pathname)) return url.href;
   } catch { /* Invalid attachment URL. */ }
+  return null;
+}
+
+function attachmentImageError(image) {
+  if (!image) return ['missing_attachment', 'Discordから添付ファイルを取得できませんでした。画像を添付し直してください。'];
+  if (!Number.isInteger(image.size) || image.size < 1 || image.size > MAX_IMAGE_BYTES) {
+    return ['invalid_size', '画像は空でない5 MB以下のファイルを指定してください。'];
+  }
+  // Discord may omit its media type. A filename is sufficient for submission;
+  // the download still has to return an actual image media type before upload.
+  const mimeType = image.content_type?.split(';', 1)[0].trim().toLowerCase();
+  const unspecified = !mimeType || mimeType === 'application/octet-stream';
+  const supported = unspecified ? /\.(?:jpe?g|png)$/i.test(image.filename ?? '') : Object.hasOwn(IMAGE_TYPES, mimeType);
+  if (!supported) return ['invalid_media_type', '画像の形式はJPEGかPNGを指定してください。'];
   return null;
 }
 
 async function uploadImage(url, env) {
   const image = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(8000) });
-  const extension = IMAGE_TYPES[image.headers.get('content-type')];
+  const mimeType = image.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
+  const extension = Object.hasOwn(IMAGE_TYPES, mimeType) ? IMAGE_TYPES[mimeType] : null;
   const size = Number(image.headers.get('content-length'));
   if (!image.ok || !extension || !Number.isInteger(size) || size < 1 || size > MAX_IMAGE_BYTES) {
     await image.body?.cancel();
@@ -136,9 +152,16 @@ export default { async fetch(request, env, ctx) {
     let imageUrl;
     if (opts.画像 !== undefined) {
       const image = i.data.resolved?.attachments?.[opts.画像];
-      imageUrl = discordImageUrl(image?.url);
-      if (!imageUrl || !Object.hasOwn(IMAGE_TYPES, image?.content_type) || !Number.isInteger(image?.size) || image.size < 1 || image.size > MAX_IMAGE_BYTES) {
-        return response(ephemeral('画像は5 MB以下のJPEGまたはPNGを指定してください。'));
+      const issue = attachmentImageError(image);
+      if (issue) {
+        const [reason, message] = issue;
+        console.warn('Discord attachment rejected', reason);
+        return response(ephemeral(message));
+      }
+      imageUrl = discordImageUrl(image.url) ?? discordImageUrl(image.proxy_url);
+      if (!imageUrl) {
+        console.warn('Discord attachment rejected', 'unsupported_url');
+        return response(ephemeral('Discordの添付画像リンクを確認できませんでした。画像を添付し直してください。'));
       }
       if (!env.BUFFER_ORGANIZATION_ID) return response(ephemeral('画像投稿のBuffer設定が未完了です。'));
     }
@@ -171,7 +194,7 @@ export default { async fetch(request, env, ctx) {
     if (!env.DISCORD_APPROVER_ROLE_ID || !i.member?.roles?.includes(env.DISCORD_APPROVER_ROLE_ID)) return response(ephemeral('承認担当ロールが必要です。'));
     const status = match[1] === 'approve' ? 'processing' : 'rejected';
     const preview = i.message?.embeds?.find(embed => embed.title === IMAGE_LABEL && embed.type === 'rich');
-    const imageUrl = discordImageUrl(preview?.image?.url);
+    const imageUrl = discordImageUrl(preview?.image?.url) ?? discordImageUrl(preview?.image?.proxy_url);
     if (status === 'processing' && match[3] && (!imageUrl || !env.BUFFER_ORGANIZATION_ID || !env.BUFFER_API_KEY)) {
       return response(ephemeral('画像またはBufferの画像投稿設定を確認してください。'));
     }

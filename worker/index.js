@@ -19,8 +19,7 @@ function attachmentImageError(image) {
   if (!Number.isInteger(image.size) || image.size < 1 || image.size > MAX_IMAGE_BYTES) {
     return ['invalid_size', '画像は空でない5 MB以下のファイルを指定してください。'];
   }
-  // Discord may omit its media type. A filename is sufficient for submission;
-  // the download still has to return an actual image media type before upload.
+  // Discord may omit its media type. At approval we check the downloaded bytes.
   const mimeType = image.content_type?.split(';', 1)[0].trim().toLowerCase();
   const unspecified = !mimeType || mimeType === 'application/octet-stream';
   const supported = unspecified ? /\.(?:jpe?g|png)$/i.test(image.filename ?? '') : Object.hasOwn(IMAGE_TYPES, mimeType);
@@ -28,32 +27,94 @@ function attachmentImageError(image) {
   return null;
 }
 
-async function uploadImage(url, env) {
-  const image = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(8000) });
-  const mimeType = image.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
-  const extension = Object.hasOwn(IMAGE_TYPES, mimeType) ? IMAGE_TYPES[mimeType] : null;
-  const size = Number(image.headers.get('content-length'));
-  if (!image.ok || !extension || !Number.isInteger(size) || size < 1 || size > MAX_IMAGE_BYTES) {
-    await image.body?.cancel();
-    throw Error('画像を取得できませんでした。添付し直してください。');
+class ImageTransferError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.code = code;
   }
-  const bytes = await image.arrayBuffer();
-  if (bytes.byteLength !== size) throw Error('画像のサイズが一致しません');
-  const uploaded = await fetch('https://uploads.buffer.com/uploads', {
-    method: 'POST',
-    redirect: 'error',
-    signal: AbortSignal.timeout(12000),
-    headers: {
-      authorization: `Bearer ${env.BUFFER_API_KEY}`,
-      'Tus-Resumable': '1.0.0',
-      'Content-Type': 'application/offset+octet-stream',
-      'Upload-Length': String(bytes.byteLength),
-      'Upload-Metadata': `filename ${btoa('image.' + extension)},organizationId ${btoa(env.BUFFER_ORGANIZATION_ID)}`
-    },
-    body: bytes
-  });
-  const asset = await uploaded.json();
-  if (!uploaded.ok || asset.status !== 'ready' || asset.type !== 'image' || !asset.id) throw Error('Bufferへの画像アップロードに失敗しました');
+}
+
+async function downloadImage(url, signal) {
+  const image = await fetch(url, { redirect: 'error', signal });
+  if (!image.ok) {
+    await image.body?.cancel();
+    throw new ImageTransferError(`discord_http_${image.status}`, `Discordから添付画像を取得できませんでした（HTTP ${image.status}）。画像を添付し直してください。`);
+  }
+
+  // The CDN may omit Content-Length. Enforce the limit on the bytes received.
+  const chunks = [];
+  let size = 0;
+  if (image.body) {
+    for await (const chunk of image.body) {
+      size += chunk.byteLength;
+      if (size > MAX_IMAGE_BYTES) {
+        throw new ImageTransferError('discord_image_too_large', '取得した画像が5 MBを超えています。');
+      }
+      chunks.push(chunk);
+    }
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  const pngHeader = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  if (pngHeader.every((byte, index) => bytes[index] === byte)) return { bytes, extension: 'png' };
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return { bytes, extension: 'jpg' };
+  throw new ImageTransferError('discord_invalid_image', 'Discordから取得したデータをJPEGまたはPNGとして確認できませんでした。');
+}
+
+async function downloadDiscordImage(urls) {
+  const signal = AbortSignal.timeout(8000);
+  let failure;
+  for (const url of urls) {
+    try {
+      return await downloadImage(url, signal);
+    } catch (error) {
+      failure = error;
+    }
+  }
+  if (failure instanceof ImageTransferError) throw failure;
+  throw new ImageTransferError('discord_download_failed', 'Discordから添付画像を取得できませんでした。画像を添付し直してください。');
+}
+
+async function uploadImage({ bytes, extension }, env) {
+  let uploaded;
+  try {
+    uploaded = await fetch('https://uploads.buffer.com/uploads', {
+      method: 'POST',
+      redirect: 'error',
+      signal: AbortSignal.timeout(12000),
+      headers: {
+        authorization: `Bearer ${env.BUFFER_API_KEY.trim()}`,
+        'Tus-Resumable': '1.0.0',
+        'Content-Type': 'application/offset+octet-stream',
+        'Upload-Length': String(bytes.byteLength),
+        'Upload-Metadata': `filename ${btoa('image.' + extension)},organizationId ${btoa(env.BUFFER_ORGANIZATION_ID.trim())}`
+      },
+      body: bytes
+    });
+  } catch {
+    throw new ImageTransferError('buffer_upload_failed', 'Bufferの画像アップロードサービスに接続できませんでした。');
+  }
+  if (!uploaded.ok) {
+    const hints = {
+      400: 'Bufferの組織IDを確認してください。',
+      401: 'BufferのAPIキーが有効か確認してください。',
+      403: 'BufferのAPIキーに assets:write があるか、組織IDが正しいか確認してください。',
+      413: 'より小さい画像を指定してください。',
+      415: '同じ画像をJPEGかPNGに保存し直してください。',
+      422: 'Bufferが画像を読み取れませんでした。画像を保存し直してください。',
+      429: '少し時間を置いてから再申請してください。'
+    };
+    await uploaded.body?.cancel();
+    throw new ImageTransferError(`buffer_http_${uploaded.status}`, `Bufferが画像を受け付けませんでした（HTTP ${uploaded.status}）。${hints[uploaded.status] ?? ''}`);
+  }
+  const asset = await uploaded.json().catch(() => null);
+  if (asset?.status !== 'ready' || asset.type !== 'image' || typeof asset.id !== 'string' || !asset.id) {
+    throw new ImageTransferError('buffer_asset_not_ready', 'Bufferから画像の登録完了を確認できませんでした。');
+  }
   return asset.id;
 }
 const response = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json' } });
@@ -98,23 +159,27 @@ async function editMessage(interaction, payload) {
   const result = await fetch(`https://discord.com/api/v10/webhooks/${interaction.application_id}/${interaction.token}/messages/@original`, { method: 'PATCH', headers: { 'content-type': 'application/json', 'user-agent': 'DiscordBot (https://github.com/Ko0808/DiscordxXBot, 0.1.0)' }, body: JSON.stringify({ ...payload, allowed_mentions: { parse: [] } }) });
   if (!result.ok) throw Error(`Discord message update failed: HTTP ${result.status}`);
 }
-async function handleDecision(interaction, env, id, status, imageUrl) {
+async function handleDecision(interaction, env, id, status, imageUrls) {
   const changed = await env.DB.prepare("UPDATE posts SET status = ? WHERE id = ? AND status = 'pending' RETURNING id, account, content").bind(status, id).first();
   if (!changed) return;
   if (status === 'rejected') {
     await editMessage(interaction, { content: `↩️ 差し戻しました。\n\n${changed.content}`, components: [] });
     return;
   }
-  await processApproval(interaction, changed, env, imageUrl);
+  await processApproval(interaction, changed, env, imageUrls);
 }
-async function processApproval(interaction, post, env, imageUrl) {
+async function processApproval(interaction, post, env, imageUrls) {
   const assets = [];
-  if (imageUrl) {
+  if (imageUrls.length) {
     try {
-      assets.push({ image: { id: await uploadImage(imageUrl, env) } });
-    } catch {
-      await env.DB.prepare("UPDATE posts SET status = 'rejected' WHERE id = ?").bind(post.id).run();
-      await editMessage(interaction, { content: `⚠️ 画像を送れなかったため予約していません。画像とBufferの設定を確認し、再申請してください。\n\n${post.content}`, components: [] });
+      const image = await downloadDiscordImage(imageUrls);
+      assets.push({ image: { id: await uploadImage(image, env) } });
+    } catch (error) {
+      const code = error instanceof ImageTransferError ? error.code : 'image_transfer_failed';
+      const detail = error instanceof ImageTransferError ? error.message : '画像の処理中にエラーが発生しました。';
+      console.warn('Image transfer failed', post.id, code);
+      await env.DB.prepare("UPDATE posts SET status = 'rejected', error = ? WHERE id = ?").bind(code, post.id).run();
+      await editMessage(interaction, { content: `⚠️ 予約していません。${detail}\n\n${post.content}`, components: [] });
       return;
     }
   }
@@ -194,11 +259,14 @@ export default { async fetch(request, env, ctx) {
     if (!env.DISCORD_APPROVER_ROLE_ID || !i.member?.roles?.includes(env.DISCORD_APPROVER_ROLE_ID)) return response(ephemeral('承認担当ロールが必要です。'));
     const status = match[1] === 'approve' ? 'processing' : 'rejected';
     const preview = i.message?.embeds?.find(embed => embed.title === IMAGE_LABEL && embed.type === 'rich');
-    const imageUrl = discordImageUrl(preview?.image?.url) ?? discordImageUrl(preview?.image?.proxy_url);
-    if (status === 'processing' && match[3] && (!imageUrl || !env.BUFFER_ORGANIZATION_ID || !env.BUFFER_API_KEY)) {
+    const imageUrls = match[3] ? [...new Set([
+      discordImageUrl(preview?.image?.url),
+      discordImageUrl(preview?.image?.proxy_url)
+    ].filter(Boolean))] : [];
+    if (status === 'processing' && match[3] && (!imageUrls.length || !env.BUFFER_ORGANIZATION_ID || !env.BUFFER_API_KEY)) {
       return response(ephemeral('画像またはBufferの画像投稿設定を確認してください。'));
     }
-    ctx.waitUntil(handleDecision(i, env, match[2], status, match[3] ? imageUrl : null).catch(error => {
+    ctx.waitUntil(handleDecision(i, env, match[2], status, imageUrls).catch(error => {
       console.error('Post decision failed', match[2], error.message);
     }));
     return response({ type: 6 });

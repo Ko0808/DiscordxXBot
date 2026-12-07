@@ -3,6 +3,23 @@ import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign } from 'node:crypto';
 import worker from '../worker/index.js';
 
+function signedInteraction(privateKey, payload) {
+  const raw = JSON.stringify(payload);
+  const timestamp = String(Math.floor(Date.now() / 1000));
+  const signature = sign(null, Buffer.from(timestamp + raw), privateKey).toString('hex');
+  return new Request('https://example.com/interactions', {
+    method: 'POST', body: raw,
+    headers: { 'X-Signature-Timestamp': timestamp, 'X-Signature-Ed25519': signature }
+  });
+}
+
+async function runInteraction(request, env) {
+  const pending = [];
+  const result = await worker.fetch(request, env, { waitUntil: promise => pending.push(promise) });
+  await Promise.all(pending);
+  return result.json();
+}
+
 test('未加工のリクエストでDiscord署名を検証し、PINGに応答する', async t => {
   const warning = t.mock.method(console, 'warn', () => {});
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
@@ -34,8 +51,8 @@ test('画像申請はDiscordの一時添付とMIMEタイプの省略に対応す
   const warning = t.mock.method(console, 'warn', () => {});
   let id = 0;
 
-  async function submit(attachment) {
-    const raw = JSON.stringify({
+  function submit(attachment) {
+    return runInteraction(signedInteraction(privateKey, {
       id: String(++id), type: 2, guild_id: guildId, application_id: '456', token: 'test-token',
       member: { user: { id: '789' } },
       data: {
@@ -47,16 +64,7 @@ test('画像申請はDiscordの一時添付とMIMEタイプの省略に対応す
         ],
         resolved: { attachments: { 10: attachment } }
       }
-    });
-    const timestamp = String(Math.floor(Date.now() / 1000));
-    const signature = sign(null, Buffer.from(timestamp + raw), privateKey).toString('hex');
-    const pending = [];
-    const result = await worker.fetch(new Request('https://example.com/interactions', {
-      method: 'POST', body: raw,
-      headers: { 'X-Signature-Timestamp': timestamp, 'X-Signature-Ed25519': signature }
-    }), env, { waitUntil: promise => pending.push(promise) });
-    await Promise.all(pending);
-    return result.json();
+    }), env);
   }
 
   const pngUrl = 'https://cdn.discordapp.com/ephemeral-attachments/456/10/screenshot.png?ex=1&is=2&hm=3';
@@ -75,4 +83,58 @@ test('画像申請はDiscordの一時添付とMIMEタイプの省略に対応す
   assert.equal(rejected.data.flags, 64);
   assert.deepEqual(warning.mock.calls.at(-1).arguments, ['Discord attachment rejected', 'unsupported_url']);
   assert.equal(fetch.mock.callCount(), 2);
+});
+
+test('承認時はDiscordの画像を取得し、Bufferのアップロード結果に応じて予約する', async t => {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const original = 'https://cdn.discordapp.com/ephemeral-attachments/456/10/screenshot.png';
+  const proxy = 'https://media.discordapp.net/ephemeral-attachments/456/10/screenshot.png?ex=1&hm=2';
+  const imageBytes = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const webhook = 'https://discord.com/api/v10/webhooks/456/test-token/messages/@original';
+  let uploadStatus = 201;
+  let queued;
+  let reply;
+  t.mock.method(console, 'warn', () => {});
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url === original) return new Response('Expired', { status: 404 });
+    if (url === proxy) return new Response(imageBytes, { headers: { 'Content-Type': 'application/octet-stream' } });
+    if (url === 'https://uploads.buffer.com/uploads') {
+      assert.deepEqual(options.body, imageBytes);
+      assert.equal(options.headers['Upload-Length'], String(imageBytes.length));
+      return uploadStatus === 201
+        ? Response.json({ status: 'ready', type: 'image', id: 'asset-10' }, { status: 201 })
+        : new Response('Forbidden', { status: uploadStatus });
+    }
+    if (url === 'https://api.buffer.com') {
+      queued = JSON.parse(options.body).variables.input;
+      return Response.json({ data: { createPost: { __typename: 'PostActionSuccess', post: { id: 'post-1' } } } });
+    }
+    assert.equal(url, webhook);
+    reply = JSON.parse(options.body).content;
+    return new Response('{}');
+  });
+  const env = {
+    DISCORD_PUBLIC_KEY: publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('hex'),
+    DISCORD_GUILD_ID: '123', DISCORD_APPROVER_ROLE_ID: '7',
+    BUFFER_ORGANIZATION_ID: 'org', BUFFER_API_KEY: 'test-key', BUFFER_MAIN_CHANNEL_ID: 'main-channel',
+    DB: {
+      prepare: () => ({
+        bind: () => ({ first: async () => ({ id: '10', account: 'main', content: '画像のテスト' }), run: async () => {} })
+      })
+    }
+  };
+  const approval = {
+    type: 3, guild_id: '123', application_id: '456', token: 'test-token', member: { roles: ['7'] },
+    data: { custom_id: 'approve:10:image' },
+    message: { embeds: [{ title: '投稿申請の添付画像', type: 'rich', image: { url: original, proxy_url: proxy } }] }
+  };
+  assert.deepEqual(await runInteraction(signedInteraction(privateKey, approval), env), { type: 6 });
+  assert.deepEqual(queued.assets, [{ image: { id: 'asset-10' } }]);
+  assert.match(reply, /キューに登録しました/);
+
+  uploadStatus = 403;
+  queued = undefined;
+  assert.deepEqual(await runInteraction(signedInteraction(privateKey, approval), env), { type: 6 });
+  assert.equal(queued, undefined);
+  assert.match(reply, /予約していません。Bufferが画像を受け付けませんでした（HTTP 403）。.*assets:write/);
 });

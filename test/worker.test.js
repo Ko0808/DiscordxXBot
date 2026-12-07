@@ -96,9 +96,13 @@ test('承認時はDiscordの画像を取得し、Bufferのアップロード結�
   let reply;
   t.mock.method(console, 'warn', () => {});
   t.mock.method(globalThis, 'fetch', async (url, options) => {
-    if (url === original) return new Response('Expired', { status: 404 });
-    if (url === proxy) return new Response(imageBytes, { headers: { 'Content-Type': 'application/octet-stream' } });
+    if (url === original || url === proxy) {
+      assert.equal(options.redirect, 'manual');
+      if (url === original) return new Response('Expired', { status: 404 });
+      return new Response(imageBytes, { headers: { 'Content-Type': 'application/octet-stream' } });
+    }
     if (url === 'https://uploads.buffer.com/uploads') {
+      assert.equal(options.redirect, 'manual');
       assert.deepEqual(options.body, imageBytes);
       assert.equal(options.headers['Upload-Length'], String(imageBytes.length));
       return uploadStatus === 201

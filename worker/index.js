@@ -35,7 +35,8 @@ class ImageTransferError extends Error {
 }
 
 async function downloadImage(url, signal) {
-  const image = await fetch(url, { redirect: 'error', signal });
+  // Workers supports manual redirects at our compatibility date. The status check rejects them.
+  const image = await fetch(url, { redirect: 'manual', signal });
   if (!image.ok) {
     await image.body?.cancel();
     throw new ImageTransferError(`discord_http_${image.status}`, `Discordから添付画像を取得できませんでした（HTTP ${image.status}）。画像を添付し直してください。`);
@@ -84,7 +85,7 @@ async function uploadImage({ bytes, extension }, env) {
   try {
     uploaded = await fetch('https://uploads.buffer.com/uploads', {
       method: 'POST',
-      redirect: 'error',
+      redirect: 'manual',
       signal: AbortSignal.timeout(12000),
       headers: {
         authorization: `Bearer ${env.BUFFER_API_KEY.trim()}`,

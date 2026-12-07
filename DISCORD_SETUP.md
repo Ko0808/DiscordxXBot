@@ -1,6 +1,6 @@
 # Discord → Buffer → X の接続準備
 
-この版は `/投稿申請` でテキストを受け付け、指定した承認担当ロールの人がボタンを押すとBufferの該当Xアカウントのキューへ追加します。公開時刻はBufferのキュー設定に従います。まだ実アカウントでの接続試験はしていません。
+チャンネルに投稿した後、同じチャンネルで `/投稿申請` の投稿先を選択すると、本人の直近の投稿を承認チャンネルに送ります。コマンドへの応答は本人にのみ表示されます。指定した承認担当ロールの人がボタンを押すとBufferの該当Xアカウントのキューへ追加します。公開時刻はBufferのキュー設定に従います。
 
 ## 外部サービスで必要なもの
 
@@ -15,6 +15,8 @@
 Wranglerを用意しCloudflareにログインした後、`npx wrangler d1 create discord-x-bot` を実行し、表示されたIDを `wrangler.toml` の `database_id` に入れます。その後 `npx wrangler d1 execute discord-x-bot --remote --file=worker/schema.sql` を実行します。
 
 WorkerのSecretsとして `DISCORD_PUBLIC_KEY`, `DISCORD_GUILD_ID`, `DISCORD_APPROVER_ROLE_ID`, `BUFFER_API_KEY`, `BUFFER_MAIN_CHANNEL_ID`, `BUFFER_SUB_CHANNEL_ID` を設定します（`npx wrangler secret put 名前`）。未使用の投稿先のChannel IDは省略できます。デプロイ後、DiscordアプリのInteractions Endpoint URLに `https://<workerのURL>/interactions` を設定します。
+
+直近の投稿を取得するため、Workerに `DISCORD_BOT_TOKEN` をSecretとして登録し、`DISCORD_APPROVAL_CHANNEL_ID` に承認担当者用チャンネルのIDを設定します。Discord Developer PortalのBot設定でMessage Content Intentを有効にします。Botに投稿元チャンネルの「チャンネルを見る」「メッセージ履歴を読む」と、承認チャンネルの「チャンネルを見る」「メッセージを送信」「リンクを埋め込む」を許可します。Bot TokenをチャットやGitに貼らないでください。
 
 PowerShellで `powershell -ExecutionPolicy Bypass -File .\scripts\register-command.ps1` を実行し、Application ID、サーバーID、Bot Tokenを入力します。トークンの入力は画面に表示されません。このスクリプトは `/投稿申請` を個別に登録・更新し、他のコマンドを一括置換しません。
 

@@ -38,6 +38,39 @@ test('未加工のリクエストでDiscord署名を検証し、PINGに応答す
   assert.deepEqual(warning.mock.calls[1].arguments, ['Discord signature rejected', 'missing_public_key']);
 });
 
+test('本人の最新メッセージを承認チャンネルに送り、応答を本人だけに表示する', async t => {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const calls = [];
+  const image = 'https://cdn.discordapp.com/attachments/100/200/photo.png';
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    calls.push({ url: String(url), options });
+    if (String(url).includes('/channels/100/messages?')) {
+      return Response.json([
+        { id: '299', type: 0, author: { id: 'another' }, content: '他の人', attachments: [] },
+        { id: '298', type: 0, author: { id: '789' }, content: '本文と画像', attachments: [{ filename: 'photo.png', size: 20, content_type: 'image/png', url: image }] }
+      ]);
+    }
+    return Response.json({});
+  });
+  let saved;
+  const env = {
+    DISCORD_PUBLIC_KEY: publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('hex'),
+    DISCORD_GUILD_ID: '123', DISCORD_BOT_TOKEN: 'token', DISCORD_APPROVAL_CHANNEL_ID: '200', BUFFER_ORGANIZATION_ID: 'org',
+    DB: { prepare: () => ({ bind: (...args) => ({ run: async () => { saved = args; } }) }) }
+  };
+  const interaction = { id: '300', type: 2, channel_id: '100', guild_id: '123', application_id: '456', token: 'test',
+    member: { user: { id: '789' } }, data: { name: '投稿申請', options: [{ name: '投稿先', value: 'main' }] } };
+  assert.deepEqual(await runInteraction(signedInteraction(privateKey, interaction), env), { type: 5, data: { flags: 64 } });
+  assert.deepEqual(saved, ['300', 'main', '本文と画像', 'pending', '789']);
+  assert.match(calls[0].url, /before=300/);
+  assert.equal(calls[1].url, 'https://discord.com/api/v10/channels/200/messages');
+  const approval = JSON.parse(calls[1].options.body);
+  assert.match(approval.content, /本文と画像/);
+  assert.equal(approval.embeds[0].image.url, image);
+  assert.match(approval.components[0].components[0].custom_id, /^approve:300:image$/);
+  assert.match(JSON.parse(calls[2].options.body).content, /申請しました/);
+});
+
 test('画像申請はDiscordの一時添付とMIMEタイプの省略に対応する', async t => {
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
   const guildId = '123';

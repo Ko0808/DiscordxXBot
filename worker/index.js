@@ -6,6 +6,29 @@ const IMAGE_LABEL = '投稿申請の添付画像';
 const IMAGE_TYPES = { 'image/jpeg': 'jpg', 'image/png': 'png' };
 const DISCORD_ATTACHMENT_ORIGINS = new Set(['https://cdn.discordapp.com', 'https://media.discordapp.net']);
 
+async function latestAuthorMessage(interaction, token) {
+  let before = interaction.id;
+  while (true) {
+    const url = new URL(`https://discord.com/api/v10/channels/${interaction.channel_id}/messages`);
+    url.searchParams.set('limit', '100');
+    url.searchParams.set('before', before);
+    const result = await fetch(url, {
+      headers: { authorization: `Bot ${token.trim()}` },
+      redirect: 'manual',
+      signal: AbortSignal.timeout(8000)
+    });
+    if (!result.ok) throw new Error(`Discord message history HTTP ${result.status}`);
+    const messages = await result.json();
+    if (!Array.isArray(messages)) throw new Error('Invalid Discord message history response');
+    const message = messages.find(item => item.author?.id === interaction.member.user.id && [0, 19].includes(item.type) && !item.author.bot);
+    if (message) return message;
+    if (messages.length < 100) return null;
+    const next = messages[messages.length - 1]?.id;
+    if (!next || next === before) throw new Error('Invalid Discord message history cursor');
+    before = next;
+  }
+}
+
 function discordImageUrl(value) {
   try {
     const url = new URL(value);
@@ -160,6 +183,73 @@ async function editMessage(interaction, payload) {
   const result = await fetch(`https://discord.com/api/v10/webhooks/${interaction.application_id}/${interaction.token}/messages/@original`, { method: 'PATCH', headers: { 'content-type': 'application/json', 'user-agent': 'DiscordBot (https://github.com/Ko0808/DiscordxXBot, 0.1.0)' }, body: JSON.stringify({ ...payload, allowed_mentions: { parse: [] } }) });
   if (!result.ok) throw Error(`Discord message update failed: HTTP ${result.status}`);
 }
+async function submitLatestMessage(interaction, env, account) {
+  try {
+    const message = await latestAuthorMessage(interaction, env.DISCORD_BOT_TOKEN);
+    if (!message) {
+      await editMessage(interaction, { content: 'このチャンネルにあなたの投稿が見つかりませんでした。' });
+      return;
+    }
+    const attachments = message.attachments ?? [];
+    if (attachments.length > 1) {
+      await editMessage(interaction, { content: '画像は1枚まで申請できます。画像を1枚にして投稿し直してください。' });
+      return;
+    }
+    const content = message.content?.trim() ?? '';
+    if (!content && !attachments.length) {
+      await editMessage(interaction, { content: '投稿の本文を取得できませんでした。本文とBotのメッセージ内容の権限を確認してください。' });
+      return;
+    }
+    const { weightedLength, valid } = content ? twitterText.parseTweet(content) : { weightedLength: 0, valid: true };
+    if (weightedLength > X_POST_LIMIT) {
+      await editMessage(interaction, { content: `Xの文字数上限を ${weightedLength - X_POST_LIMIT} 文字超えています（${weightedLength} / ${X_POST_LIMIT}）。` });
+      return;
+    }
+    if (!valid) {
+      await editMessage(interaction, { content: 'Xで使用できない文字が含まれています。' });
+      return;
+    }
+    let imageUrl;
+    if (attachments.length) {
+      const issue = attachmentImageError(attachments[0]);
+      if (issue) {
+        await editMessage(interaction, { content: issue[1] });
+        return;
+      }
+      imageUrl = discordImageUrl(attachments[0].url) ?? discordImageUrl(attachments[0].proxy_url);
+      if (!imageUrl || !env.BUFFER_ORGANIZATION_ID) {
+        await editMessage(interaction, { content: '画像またはBufferの画像投稿設定を確認してください。' });
+        return;
+      }
+    }
+    await env.DB.prepare('INSERT INTO posts (id, account, content, status, author_id) VALUES (?, ?, ?, ?, ?)').bind(interaction.id, account, content, 'pending', interaction.member.user.id).run();
+    const approval = await fetch(`https://discord.com/api/v10/channels/${env.DISCORD_APPROVAL_CHANNEL_ID.trim()}/messages`, {
+      method: 'POST',
+      redirect: 'manual',
+      headers: { authorization: `Bot ${env.DISCORD_BOT_TOKEN.trim()}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        content: `📝 投稿申請｜${account === 'main' ? 'メイン' : 'サブ'}\n申請者: <@${interaction.member.user.id}>\n\n${content}`,
+        allowed_mentions: { parse: [] },
+        embeds: imageUrl ? [{ title: IMAGE_LABEL, image: { url: imageUrl } }] : [],
+        components: [{ type: 1, components: [
+          { type: 2, style: 3, label: '承認して予約', custom_id: `approve:${interaction.id}${imageUrl ? ':image' : ''}` },
+          { type: 2, style: 4, label: '差し戻し', custom_id: `reject:${interaction.id}` }
+        ] }],
+        nonce: interaction.id,
+        enforce_nonce: true
+      })
+    });
+    if (!approval.ok) {
+      await env.DB.prepare("UPDATE posts SET status = 'rejected', error = ? WHERE id = ? AND status = 'pending'").bind(`discord_approval_http_${approval.status}`, interaction.id).run();
+      await editMessage(interaction, { content: `承認チャンネルに送れませんでした（HTTP ${approval.status}）。Botの権限とチャンネル設定を確認してください。` });
+      return;
+    }
+    await editMessage(interaction, { content: 'あなたの最新の投稿を承認チャンネルに申請しました。' });
+  } catch (error) {
+    console.error('Latest message submission failed', interaction.id, error.message);
+    await editMessage(interaction, { content: '申請処理の結果を確認できません。承認チャンネルを確認してください。' });
+  }
+}
 async function handleDecision(interaction, env, id, status, imageUrls) {
   const changed = await env.DB.prepare("UPDATE posts SET status = ? WHERE id = ? AND status = 'pending' RETURNING id, account, content").bind(status, id).first();
   if (!changed) return;
@@ -215,6 +305,12 @@ export default { async fetch(request, env, ctx) {
   if (!env.DISCORD_GUILD_ID || i.guild_id !== env.DISCORD_GUILD_ID) return response(ephemeral('このサーバーでは利用できません。'));
   if (i.type === 2 && i.data?.name === '投稿申請') {
     const opts = Object.fromEntries((i.data.options || []).map(o => [o.name, o.value]));
+    if (opts.本文 === undefined) {
+      if (!['main', 'sub'].includes(opts.投稿先)) return response(ephemeral('投稿先を確認してください。'));
+      if (!env.DISCORD_BOT_TOKEN?.trim() || !env.DISCORD_APPROVAL_CHANNEL_ID?.trim()) return response(ephemeral('Botまたは承認チャンネルの設定が不足しています。'));
+      ctx.waitUntil(submitLatestMessage(i, env, opts.投稿先).catch(error => console.error('Latest message response failed', i.id, error.message)));
+      return response({ type: 5, data: { flags: 64 } });
+    }
     if (!['main', 'sub'].includes(opts.投稿先) || typeof opts.本文 !== 'string' || !opts.本文.trim() || opts.本文.length > 1500) return response(ephemeral('投稿先と本文を確認してください。本文は1500文字以内です。'));
     const content = opts.本文.trim();
     const { weightedLength, valid } = twitterText.parseTweet(content);

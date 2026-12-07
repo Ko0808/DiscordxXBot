@@ -100,6 +100,53 @@ test('テンプレートから文章を作成し、長すぎる場合は申請�
   }
 });
 
+test('イベントを登録、一覧表示し、登録者だけが削除できる', async t => {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const events = new Map();
+  let reply;
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    reply = JSON.parse(options.body).content;
+    return new Response('{}');
+  });
+  const env = {
+    DISCORD_PUBLIC_KEY: publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('hex'),
+    DISCORD_GUILD_ID: '123', DISCORD_APPROVER_ROLE_ID: 'admin',
+    DB: { prepare: sql => ({
+      run: async () => {},
+      bind: (...args) => ({
+        run: async () => {
+          if (sql.startsWith('INSERT')) events.set(args[0], { id: args[0], name: args[1], event_date: args[2], location: args[3], created_by: args[4] });
+        },
+        all: async () => ({ results: [...events.values()].slice(args[0], args[0] + 8) }),
+        first: async () => {
+          const event = events.get(args[0]);
+          if (!event || (event.created_by !== args[1] && args[2] !== 1)) return null;
+          events.delete(args[0]);
+          return { name: event.name };
+        }
+      })
+    }) }
+  };
+  const command = (name, options = [], user = '789') => ({
+    id: '300', type: 2, guild_id: '123', application_id: '456', token: 'test',
+    member: { user: { id: user }, roles: [] }, data: { name, options }
+  });
+  const options = [{ name: 'イベント名', value: '試食会' }, { name: '開催日', value: '2026-02-30' }];
+  assert.deepEqual(await runInteraction(signedInteraction(privateKey, command('イベント登録', options)), env), { type: 5, data: { flags: 64 } });
+  assert.match(reply, /開催日を確認/);
+  assert.equal(events.size, 0);
+  options[1].value = '2026-12-20';
+  await runInteraction(signedInteraction(privateKey, command('イベント登録', options)), env);
+  assert.match(reply, /登録しました/);
+  await runInteraction(signedInteraction(privateKey, command('イベント一覧')), env);
+  assert.match(reply, /2026-12-20 試食会.*300/);
+  await runInteraction(signedInteraction(privateKey, command('イベント削除', [{ name: 'id', value: '300' }], 'other')), env);
+  assert.match(reply, /権限がありません/);
+  await runInteraction(signedInteraction(privateKey, command('イベント削除', [{ name: 'id', value: '300' }])), env);
+  assert.match(reply, /削除しました/);
+  assert.equal(events.size, 0);
+});
+
 test('画像申請はDiscordの一時添付とMIMEタイプの省略に対応する', async t => {
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
   const guildId = '123';

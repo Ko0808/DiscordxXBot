@@ -188,6 +188,44 @@ async function editMessage(interaction, payload) {
   const result = await fetch(`https://discord.com/api/v10/webhooks/${interaction.application_id}/${interaction.token}/messages/@original`, { method: 'PATCH', headers: { 'content-type': 'application/json', 'user-agent': 'DiscordBot (https://github.com/Ko0808/DiscordxXBot, 0.1.0)' }, body: JSON.stringify({ ...payload, allowed_mentions: { parse: [] } }) });
   if (!result.ok) throw Error(`Discord message update failed: HTTP ${result.status}`);
 }
+async function handleEventCommand(interaction, env) {
+  try {
+    await env.DB.prepare("CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, name TEXT NOT NULL, event_date TEXT NOT NULL, location TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").run();
+    if (interaction.data.name === 'イベント一覧') {
+      const page = interaction.data.options?.find(option => option.name === 'ページ')?.value ?? 1;
+      if (!Number.isInteger(page) || page < 1 || page > 10000) {
+        await editMessage(interaction, { content: 'ページ番号を確認してください。' });
+        return;
+      }
+      const result = await env.DB.prepare('SELECT id, name, event_date, location FROM events ORDER BY event_date DESC, created_at DESC, id DESC LIMIT 8 OFFSET ?').bind((page - 1) * 8).all();
+      const events = result.results ?? [];
+      const lines = events.map(event => `・${event.event_date} ${event.name}${event.location ? `（${event.location}）` : ''}［ID: ${event.id}］`);
+      await editMessage(interaction, { content: events.length ? `登録済みイベント（開催日の新しい順・${page}ページ）\n${lines.join('\n')}` : 'このページにイベントはありません。' });
+      return;
+    }
+    const options = Object.fromEntries((interaction.data.options ?? []).map(option => [option.name, option.value]));
+    if (interaction.data.name === 'イベント削除') {
+      const id = typeof options.id === 'string' ? options.id.trim() : '';
+      const approver = env.DISCORD_APPROVER_ROLE_ID && interaction.member.roles?.includes(env.DISCORD_APPROVER_ROLE_ID);
+      const deleted = await env.DB.prepare('DELETE FROM events WHERE id = ? AND (created_by = ? OR ? = 1) RETURNING name').bind(id, interaction.member.user.id, approver ? 1 : 0).first();
+      await editMessage(interaction, { content: deleted ? `「${deleted.name}」を削除しました。` : 'イベントが見つからないか、削除する権限がありません。' });
+      return;
+    }
+    const name = typeof options.イベント名 === 'string' ? options.イベント名.trim() : '';
+    const date = typeof options.開催日 === 'string' ? options.開催日.trim() : '';
+    const location = typeof options.場所 === 'string' ? options.場所.trim() : '';
+    const parsed = new Date(`${date}T00:00:00.000Z`);
+    if (!name || name.length > 100 || location.length > 100 || !/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== date) {
+      await editMessage(interaction, { content: 'イベント名と開催日を確認してください。開催日は YYYY-MM-DD の形式で入力します。' });
+      return;
+    }
+    await env.DB.prepare('INSERT INTO events (id, name, event_date, location, created_by) VALUES (?, ?, ?, ?, ?)').bind(interaction.id, name, date, location, interaction.member.user.id).run();
+    await editMessage(interaction, { content: `イベントを登録しました。\n${date} ${name}${location ? `（${location}）` : ''}` });
+  } catch (error) {
+    console.error('Event command failed', interaction.id, error.message);
+    await editMessage(interaction, { content: 'イベントの処理に失敗しました。時間をおいてもう一度お試しください。' });
+  }
+}
 async function submitLatestMessage(interaction, env, account) {
   try {
     const message = await latestAuthorMessage(interaction, env.DISCORD_BOT_TOKEN);
@@ -308,6 +346,10 @@ export default { async fetch(request, env, ctx) {
   let i; try { i = JSON.parse(new TextDecoder().decode(raw)); } catch { return response({ error: 'Invalid JSON' }, 400); }
   if (i.type === 1) return response({ type: 1 });
   if (!env.DISCORD_GUILD_ID || i.guild_id !== env.DISCORD_GUILD_ID) return response(ephemeral('このサーバーでは利用できません。'));
+  if (i.type === 2 && ['イベント登録', 'イベント一覧', 'イベント削除'].includes(i.data?.name)) {
+    ctx.waitUntil(handleEventCommand(i, env).catch(error => console.error('Event response failed', i.id, error.message)));
+    return response({ type: 5, data: { flags: 64 } });
+  }
   if (i.type === 2 && i.data?.name === 'テンプレート') {
     const kind = i.data.options?.find(option => option.name === '種類')?.value;
     const template = TEMPLATES[kind];

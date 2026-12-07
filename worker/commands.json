@@ -1,5 +1,13 @@
 [
   {
+    "name": "広報パネル",
+    "description": "イベント、テンプレート、投稿状況を開きます",
+    "type": 1,
+    "options": [
+      { "type": 5, "name": "設置", "description": "このチャンネルにパネルの入口を設置する（管理者向け）", "required": false }
+    ]
+  },
+  {
     "name": "投稿申請",
     "description": "Xへの投稿案を申請します",
     "type": 1,

@@ -23,7 +23,7 @@ export function modalFields(components = []) {
 export function eventForm(event = {}) {
   return { custom_id: 'event:register', title: 'イベント登録', components: [
     input('name', 'イベント名', { value: event.name, required: true }),
-    input('date', '開催日', { value: event.date, description: 'YYYY-MM-DD で入力（例 2026-12-20）', required: true, max_length: 10 }),
+    input('date', '開催日', { value: event.date, description: '例 12/20、12月20日、2026年12月20日', required: true, max_length: 24 }),
     input('place', '場所（任意）', { value: event.place })
   ] };
 }
@@ -49,9 +49,9 @@ export function templateButtons(prefix) {
   return row(...Object.entries(TEMPLATES).map(([kind, template]) => button(`${prefix}:${kind}`, template.title)));
 }
 
-export function templateForm(kind, event = {}) {
+export function templateForm(kind, event = {}, eventId) {
   const template = TEMPLATES[kind];
-  return { custom_id: `template:${kind}`, title: template.title, components: [
+  return { custom_id: `template:${kind}${eventId ? `:${eventId}` : ''}`, title: template.title, components: [
     input('name', 'イベント名', { value: event.name, required: true }),
     input('date', '日時（任意）', { value: event.date, description: '例 12月20日 14:00' }),
     input('place', '場所（任意）', { value: event.place }),
@@ -69,15 +69,15 @@ export function templateText(kind, fields) {
   return lines.join('\n');
 }
 
-export function templateEditForm(content, hasImage) {
-  return { custom_id: 'template:edit-submit', title: '投稿プレビューを編集', components: [
+export function templateEditForm(content, hasImage, context = '') {
+  return { custom_id: `template:edit-submit${context}`, title: '投稿プレビューを編集', components: [
     input('body', '投稿本文', { value: content, required: true, style: 2, max_length: 1500 }),
     { type: 18, label: '画像（任意）', description: hasImage ? 'JPEG・PNGを1枚、5 MBまで。未選択なら現在の画像を使います。' : 'JPEG・PNGを1枚、5 MBまで。',
       component: { type: 19, custom_id: 'image', required: false, min_values: 0, max_values: 1, file_types: ['.jpg', '.jpeg', '.png'] } }
   ] };
 }
 
-export function templatePreview(content, { weightedLength, valid }, imageUrl, notice = '') {
+export function templatePreview(content, { weightedLength, valid }, imageUrl, notice = '', context = '') {
   return {
     content: notice,
     embeds: [{
@@ -87,10 +87,10 @@ export function templatePreview(content, { weightedLength, valid }, imageUrl, no
       footer: { text: `Xの文字数 ${weightedLength} / 280` }
     }, ...(imageUrl ? [{ title: '添付画像', image: { url: imageUrl } }] : [])],
     components: [row(
-      { ...button('template:send', '承認に送る', 1), disabled: !valid || Boolean(notice) },
-      button('template:edit', '本文・画像を編集'),
-      ...(imageUrl ? [button('template:remove-image', '画像を外す')] : []),
+      { ...button(`template:send${context}`, '承認に送る', 1), disabled: !valid || Boolean(notice) },
+      button(`template:edit${context}`, '本文・画像を編集'),
+      ...(imageUrl ? [button(`template:remove-image${context}`, '画像を外す')] : []),
       button('template:cancel', '閉じる')
-    )]
+    ), row(button('panel:home', 'パネルへ戻る'))]
   };
 }

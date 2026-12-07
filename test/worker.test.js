@@ -135,7 +135,8 @@ test('非公開プレビューで編集した画像付き投稿を一度だけ�
     custom_id: 'template:announcement', components: [{ type: 18, component: { custom_id: 'name', value: '試食会' } }]
   } }), env);
   const preview = { id: '500', ...rawPreview.data };
-  const edit = await runInteraction(signedInteraction(privateKey, { ...interaction, type: 3, message: preview, data: { custom_id: 'template:edit' } }), env);
+  const edit = await runInteraction(signedInteraction(privateKey, { ...interaction, type: 3, message: preview,
+    data: { custom_id: preview.components[0].components[1].custom_id } }), env);
   assert.equal(edit.type, 9);
   assert.equal(edit.data.components[1].component.type, 19);
   const edited = await runInteraction(signedInteraction(privateKey, { ...interaction, type: 5, message: preview, data: {
@@ -148,12 +149,12 @@ test('非公開プレビューで編集した画像付き投稿を一度だけ�
   } }), env);
   assert.equal(edited.type, 7);
   assert.equal(edited.data.embeds[1].image.url, imageUrl);
-  const send = { ...interaction, type: 3, message: { ...preview, ...edited.data }, data: { custom_id: 'template:send' } };
+  const send = { ...interaction, type: 3, message: { ...preview, ...edited.data }, data: { custom_id: edited.data.components[0].components[0].custom_id } };
   await Promise.all([send, { ...send, id: '401' }].map(item => runInteraction(signedInteraction(privateKey, item), env)));
   assert.equal(queued.length, 1);
   assert.equal(queued[0].embeds[0].image.url, 'attachment://post.png');
-  assert.equal(queued[0].components[0].components[0].custom_id, 'approve:500:image');
-  assert.deepEqual(saved.get('500'), { account: 'main', content: '試食会の受付を始めました' });
+  assert.equal(queued[0].components[0].components[0].custom_id, 'approve:400:image');
+  assert.deepEqual(saved.get('400'), { account: 'main', content: '試食会の受付を始めました' });
 });
 
 test('イベントを登録、一覧表示し、権限のある利用者が削除できる', async t => {
@@ -199,14 +200,20 @@ test('イベントを登録、一覧表示し、権限のある利用者が削�
     { type: 18, component: { custom_id: 'date', value: '2026-12-20' } },
     { type: 18, component: { custom_id: 'place', value: 'ホール' } }
   ] } };
-  await runInteraction(signedInteraction(privateKey, registration), env);
+  const dateConfirmation = await runInteraction(signedInteraction(privateKey, registration), env);
+  assert.equal(dateConfirmation.data.flags, 64);
+  assert.equal(events.size, 0);
+  await runInteraction(signedInteraction(privateKey, {
+    ...registration, type: 3, data: { custom_id: 'event:save' }, message: { id: '300', ...dateConfirmation.data }
+  }), env);
   assert.match(reply.embeds[0].title, /登録しました/);
   await runInteraction(signedInteraction(privateKey, command('イベント一覧')), env);
   assert.deepEqual(reply.components[0].components[0].options[0], { label: '試食会', value: '300', description: '2026-12-20 ・ ホール' });
   const select = { ...command('イベント一覧'), type: 3, data: { custom_id: 'event:select', values: ['300'] } };
   assert.deepEqual(await runInteraction(signedInteraction(privateKey, select), env), { type: 6 });
-  const pickTemplate = { ...select, message: reply, data: { custom_id: 'event:template:announcement' } };
+  const pickTemplate = { ...select, message: reply, data: { custom_id: reply.components[0].components[0].custom_id } };
   const form = await runInteraction(signedInteraction(privateKey, pickTemplate), env);
+  assert.equal(form.data.custom_id, 'template:announcement:300');
   assert.deepEqual(form.data.components.slice(0, 3).map(label => label.component.value), ['試食会', '2026-12-20', 'ホール']);
   await runInteraction(signedInteraction(privateKey, command('イベント削除', [{ name: 'id', value: '300' }], 'other')), env);
   assert.match(reply.content, /権限がありません/);

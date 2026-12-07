@@ -3,6 +3,8 @@ import {
   TEMPLATES, button, row, eventForm, eventFields, eventFromMessage, modalFields,
   templateButtons, templateForm, templateText, templateEditForm, templatePreview
 } from './event-ui.js';
+import { COMPONENTS_V2, card, discordAccount, panelHome, panelLauncher, reviewCard } from './discord-ui.js';
+import { bufferQuery, countdownDate, countdownDays, displayTime, eventDateFromInput, publicationPlan } from './scheduling.js';
 
 const X_POST_LIMIT = 280;
 const MAX_IMAGE_BYTES = 5_000_000;
@@ -108,13 +110,13 @@ async function downloadDiscordImage(urls) {
   throw new ImageTransferError('discord_download_failed', 'Discordから添付画像を取得できませんでした。画像を添付し直してください。');
 }
 
-async function uploadImage({ bytes, extension }, env) {
+async function uploadImage({ bytes, extension }, env, timeout = 12000) {
   let uploaded;
   try {
     uploaded = await fetch('https://uploads.buffer.com/uploads', {
       method: 'POST',
       redirect: 'manual',
-      signal: AbortSignal.timeout(12000),
+      signal: AbortSignal.timeout(timeout),
       headers: {
         authorization: `Bearer ${env.BUFFER_API_KEY.trim()}`,
         'Tus-Resumable': '1.0.0',
@@ -176,13 +178,23 @@ async function signatureError(request, raw, configuredKey) {
     return 'signature_verification_error';
   }
 }
-async function bufferPost(post, env, assets) {
+async function bufferPost(post, env, assets, dueAt) {
   const channel = post.account === 'main' ? env.BUFFER_MAIN_CHANNEL_ID : env.BUFFER_SUB_CHANNEL_ID;
-  if (!env.BUFFER_API_KEY || !channel) throw Error('Bufferの設定が不足しています');
-  const result = await fetch('https://api.buffer.com', { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${env.BUFFER_API_KEY}` }, body: JSON.stringify({ query: 'mutation Create($input: CreatePostInput!) { createPost(input: $input) { __typename ... on PostActionSuccess { post { id } } ... on MutationError { message } } }', variables: { input: { text: post.content, channelId: channel, schedulingType: 'automatic', mode: 'addToQueue', assets } } }) });
-  const data = await result.json();
-  if (!result.ok || data.errors || data.data?.createPost?.__typename !== 'PostActionSuccess') throw Error(data.errors?.[0]?.message || data.data?.createPost?.message || 'Bufferから不明な応答');
-  return data.data.createPost.post.id;
+  const input = {
+    text: post.content, channelId: channel.trim(), schedulingType: 'automatic', assets,
+    ...(dueAt ? { mode: 'customScheduled', dueAt } : { mode: 'addToQueue' })
+  };
+  const data = await bufferQuery(env, `mutation Create($input: CreatePostInput!) {
+    createPost(input: $input) {
+      __typename
+      ... on PostActionSuccess { post { id dueAt } }
+      ... on MutationError { message }
+    }
+  }`, { input });
+  if (data.createPost?.__typename !== 'PostActionSuccess' || !data.createPost.post?.id) {
+    throw Error(data.createPost?.message || 'Bufferから不明な応答');
+  }
+  return data.createPost.post;
 }
 async function editMessage(interaction, payload) {
   const result = await fetch(`https://discord.com/api/v10/webhooks/${interaction.application_id}/${interaction.token}/messages/@original`, { method: 'PATCH', headers: { 'content-type': 'application/json', 'user-agent': 'DiscordBot (https://github.com/Ko0808/DiscordxXBot, 0.1.0)' }, body: JSON.stringify({ ...payload, allowed_mentions: { parse: [] } }) });
@@ -191,15 +203,97 @@ async function editMessage(interaction, payload) {
 const privateMessage = data => response({ type: 4, data: { ...data, flags: 64, allowed_mentions: { parse: [] } } });
 const updateMessage = data => response({ type: 7, data: { ...data, allowed_mentions: { parse: [] } } });
 const showModal = data => response({ type: 9, data });
+const panelBack = () => row(button('panel:home', 'パネルへ戻る'));
+const isApprover = (interaction, env) => Boolean(env.DISCORD_APPROVER_ROLE_ID && interaction.member?.roles?.includes(env.DISCORD_APPROVER_ROLE_ID));
+const eventsTable = db => db.prepare("CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, name TEXT NOT NULL, event_date TEXT NOT NULL, location TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").run();
+const eventLinksTable = db => db.prepare(`CREATE TABLE IF NOT EXISTS post_event_links (
+  post_id TEXT PRIMARY KEY REFERENCES posts(id) ON DELETE CASCADE, event_id TEXT NOT NULL, template_kind TEXT
+)`).run();
+const bookingSlotsTable = db => db.prepare(`CREATE TABLE IF NOT EXISTS post_booking_slots (
+  post_id TEXT PRIMARY KEY REFERENCES posts(id) ON DELETE CASCADE, account TEXT NOT NULL, due_at TEXT NOT NULL,
+  UNIQUE (account, due_at)
+)`).run();
 
-function eventCard(event, title, canDelete = false) {
+async function installPanel(interaction, env) {
+  const result = await fetch(`https://discord.com/api/v10/channels/${interaction.channel_id}/messages`, {
+    method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(5000),
+    headers: { authorization: `Bot ${env.DISCORD_BOT_TOKEN.trim()}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ ...panelLauncher(), nonce: interaction.id, enforce_nonce: true })
+  });
+  if (!result.ok) {
+    await editMessage(interaction, { content: `パネルを設置できませんでした（HTTP ${result.status}）。Botにメッセージ送信を許可してください。` });
+    return;
+  }
+  const message = await result.json();
+  await editMessage(interaction, {
+    content: `[広報パネル](https://discord.com/channels/${interaction.guild_id}/${interaction.channel_id}/${message.id})を設置しました。メッセージのメニューからピン留めできます。`
+  });
+}
+
+async function showPostStatuses(interaction, env) {
+  const all = isApprover(interaction, env);
+  const posts = await env.DB.prepare(`SELECT account, status, buffer_id, error, substr(content, 1, 64) AS title
+    FROM posts WHERE (? = 1 OR author_id = ?) ORDER BY created_at DESC, id DESC LIMIT 8`)
+    .bind(all ? 1 : 0, interaction.member.user.id).all();
+  const rows = await Promise.all(posts.results.map(async post => {
+    let status = ({ pending: post.error ? '要対応' : '承認待ち', processing: '予約処理中', rejected: '差し戻し・終了', unknown: '要対応' })[post.status] ?? 'Bufferに登録済み';
+    if (post.status === 'queued' && post.buffer_id && env.BUFFER_API_KEY?.trim()) {
+      try {
+        const { post: remote } = await bufferQuery(env, 'query PostStatus($id: PostId!) { post(input: { id: $id }) { status dueAt sentAt } }', { id: post.buffer_id });
+        if (remote?.status === 'scheduled') status = remote.dueAt ? `予約済み・${displayTime(remote.dueAt)} JST` : '予約済み';
+        if (remote?.status === 'sent') status = remote.sentAt ? `公開済み・${displayTime(remote.sentAt)} JST` : '公開済み';
+        if (remote?.status === 'error') status = '要対応・Bufferで公開に失敗';
+        if (remote?.status === 'sending') status = '公開処理中';
+        if (remote?.status === 'draft' || remote?.status === 'needs_approval') status = '要対応・Bufferで確認';
+        if (!remote) status = '要対応・Bufferで見つかりません';
+      } catch {
+        status = 'Buffer登録済み・最新状況の取得に失敗';
+      }
+    }
+    const title = post.title.replace(/\s+/g, ' ').trim() || '画像のみ';
+    return `**${discordAccount(post.account)}｜${status}**\n${title}`;
+  }));
+  await editMessage(interaction, {
+    content: rows.length ? `**${all ? 'チームの投稿状況' : '自分の投稿状況'}**｜直近8件\n\n${rows.join('\n\n')}` : '表示できる投稿はまだありません。',
+    embeds: [], components: [row(button('panel:posts', '更新')), panelBack()]
+  });
+}
+
+async function resolveCountdown(env, post, eventId) {
+  const days = post.account === 'main' ? countdownDays(post.content) : null;
+  if (!days || days === -1) return { days };
+  await eventsTable(env.DB);
+  await eventLinksTable(env.DB);
+  const link = eventId ? { event_id: eventId } : await env.DB.prepare('SELECT event_id FROM post_event_links WHERE post_id = ?').bind(post.id).first();
+  if (link) {
+    const event = await env.DB.prepare('SELECT name, event_date AS date FROM events WHERE id = ?').bind(link.event_id).first();
+    return { days, ...event };
+  }
+  const result = await env.DB.prepare('SELECT name, event_date AS date FROM events WHERE instr(?, name) > 0 LIMIT 2').bind(post.content).all();
+  const events = result.results ?? [];
+  return { days, ...(events.length === 1 ? events[0] : {}) };
+}
+
+function schedulePreview(countdown) {
+  if (countdown.days === -1) return '要確認｜開催の何日前かを一つにしてください';
+  if (!countdown.days) return '公開日時は承認後に自動決定';
+  if (!countdown.date) return '要確認｜対象イベントを選ぶ';
+  return `${countdown.name}の${countdown.days}日前・${countdownDate(countdown).slice(0, 10)}（日本時間）`;
+}
+
+function eventCard(event, title, canDelete = false, progress = {}) {
+  const fields = eventFields(event);
+  fields.push({
+    name: '投稿計画',
+    value: Object.entries(TEMPLATES).map(([kind, template]) => `${template.title}｜${progress[kind] ?? '原稿待ち'}`).join('\n')
+  });
   return {
     content: '',
-    embeds: [{ title, fields: eventFields(event), color: 0x5865f2, footer: { text: `ID ${event.id}` } }],
-    components: [templateButtons('event:template'), row(
+    embeds: [{ title, fields, color: 0x5865f2, footer: { text: `ID ${event.id}` } }],
+    components: [row(...Object.entries(TEMPLATES).map(([kind, template]) => button(`event:template:${kind}:${event.id}`, template.title))), row(
       button('event:page:1', 'イベント一覧'),
       ...(canDelete ? [button(`event:confirm-delete:${event.id}`, '削除', 4)] : [])
-    )]
+    ), panelBack()]
   };
 }
 
@@ -221,6 +315,7 @@ async function showEventList(interaction, env, page) {
     { ...button(`event:page:${page + 1}`, '次へ'), disabled: events.length < 9 || page === 10000 },
     button('event:new', 'イベントを登録', 1)
   ));
+  components.push(panelBack());
   await editMessage(interaction, {
     content: events.length ? `**イベント一覧**｜${page}ページ\nイベントを選ぶと、登録内容の確認や投稿の作成ができます。` : 'このページにイベントはありません。',
     embeds: [], components
@@ -229,12 +324,12 @@ async function showEventList(interaction, env, page) {
 
 async function handleEventCommand(interaction, env) {
   try {
-    await env.DB.prepare("CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, name TEXT NOT NULL, event_date TEXT NOT NULL, location TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").run();
+    await eventsTable(env.DB);
     const action = interaction.data.custom_id;
     const author = interaction.member.user.id;
     const approver = Boolean(env.DISCORD_APPROVER_ROLE_ID && interaction.member.roles?.includes(env.DISCORD_APPROVER_ROLE_ID));
-    if (interaction.data.name === 'イベント一覧' || action?.startsWith('event:page:')) {
-      const page = action ? Number(action.split(':')[2]) : interaction.data.options?.find(option => option.name === 'ページ')?.value ?? 1;
+    if (interaction.data.name === 'イベント一覧' || action === 'panel:events' || action?.startsWith('event:page:')) {
+      const page = action?.startsWith('event:page:') ? Number(action.split(':')[2]) : interaction.data.options?.find(option => option.name === 'ページ')?.value ?? 1;
       if (!Number.isInteger(page) || page < 1 || page > 10000) {
         await editMessage(interaction, { content: 'ページ番号を確認してください。' });
         return;
@@ -244,7 +339,16 @@ async function handleEventCommand(interaction, env) {
     }
     if (action === 'event:select') {
       const event = await env.DB.prepare(`SELECT ${EVENT_COLUMNS}, created_by FROM events WHERE id = ?`).bind(interaction.data.values?.[0] ?? '').first();
-      await editMessage(interaction, event ? eventCard(event, 'イベント詳細', approver || event.created_by === author) : {
+      const progress = {};
+      if (event) {
+        await eventLinksTable(env.DB);
+        const { results } = await env.DB.prepare(`SELECT link.template_kind AS kind, p.status FROM post_event_links link JOIN posts p ON p.id = link.post_id
+          WHERE link.event_id = ? AND link.template_kind IS NOT NULL ORDER BY p.created_at ASC, p.id ASC`).bind(event.id).all();
+        for (const item of results) {
+          progress[item.kind] = ({ pending: '承認待ち', processing: '予約処理中', queued: 'Buffer登録済み', rejected: '差し戻し・終了', unknown: '要対応' })[item.status];
+        }
+      }
+      await editMessage(interaction, event ? eventCard(event, 'イベント詳細', approver || event.created_by === author, progress) : {
         content: 'イベントが見つかりませんでした。', embeds: [], components: [row(button('event:page:1', 'イベント一覧'))]
       });
       return;
@@ -259,7 +363,7 @@ async function handleEventCommand(interaction, env) {
       });
       return;
     }
-    const fields = modalFields(interaction.data.components);
+    const fields = action === 'event:save' ? eventFromMessage(interaction.message) : modalFields(interaction.data.components);
     const name = (fields.name ?? options.イベント名 ?? '').trim();
     const date = (fields.date ?? options.開催日 ?? '').trim();
     const place = (fields.place ?? options.場所 ?? '').trim();
@@ -272,8 +376,9 @@ async function handleEventCommand(interaction, env) {
       });
       return;
     }
-    await env.DB.prepare('INSERT INTO events (id, name, event_date, location, created_by) VALUES (?, ?, ?, ?, ?)').bind(interaction.id, name, date, place, interaction.member.user.id).run();
-    await editMessage(interaction, eventCard({ id: interaction.id, name, date, place }, 'イベントを登録しました', true));
+    const id = action === 'event:save' ? interaction.message.id : interaction.id;
+    await env.DB.prepare('INSERT INTO events (id, name, event_date, location, created_by) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING').bind(id, name, date, place, author).run();
+    await editMessage(interaction, eventCard({ id, name, date, place }, 'イベントを登録しました', true));
   } catch (error) {
     console.error('Event command failed', interaction.id, error.message);
     await editMessage(interaction, { content: 'イベントの処理に失敗しました。時間をおいてもう一度お試しください。' });
@@ -326,14 +431,83 @@ async function submitLatestMessage(interaction, env, account) {
   }
 }
 
-async function sendForApproval(env, { id, author, account, content, imageUrl, imageFile, preview = false }) {
+async function submitMention(interaction, env, { account, sourceId, author }) {
+  const finish = content => editMessage(interaction, { content });
+  try {
+    const source = await fetch(`https://discord.com/api/v10/channels/${interaction.channel_id}/messages/${sourceId}`, {
+      headers: { authorization: `Bot ${env.DISCORD_BOT_TOKEN.trim()}` },
+      redirect: 'manual', signal: AbortSignal.timeout(5000)
+    });
+    if (!source.ok) return finish(source.status === 404
+      ? '元の投稿が見つかりません。本文と画像をメンション付きで送り直してください。'
+      : '元の投稿を取得できませんでした。少し待ってから、もう一度投稿先を選んでください。');
+    const message = await source.json();
+    const botId = interaction.message.author.id;
+    const mention = new RegExp(`<@!?${botId}>`, 'g');
+    if (message.author?.id !== author || !message.content?.match(mention)) {
+      return finish('元の投稿とBotへのメンションを確認してください。');
+    }
+    const content = message.content.replace(mention, '').trim();
+    const attachments = message.attachments ?? [];
+    if (attachments.length > 1) return finish('画像は1枚までです。元の投稿を編集して、もう一度投稿先を選んでください。');
+    if (!content && !attachments.length) return finish('本文または画像を元の投稿に追加してください。');
+    if (content) {
+      const { weightedLength, valid } = twitterText.parseTweet(content);
+      if (!valid) return finish(`本文の文字数や記号を確認してください（Xの文字数 ${weightedLength} / ${X_POST_LIMIT}）。修正後、同じボタンを使えます。`);
+    }
+    let imageFile;
+    if (attachments.length) {
+      const image = attachments[0];
+      const issue = attachmentImageError(image);
+      if (issue) return finish(issue[1]);
+      if (!env.BUFFER_ORGANIZATION_ID?.trim()) return finish('画像投稿のBuffer設定が完了していません。');
+      const urls = [...new Set([discordImageUrl(image.url), discordImageUrl(image.proxy_url)].filter(Boolean))];
+      try {
+        imageFile = await downloadDiscordImage(urls);
+      } catch (error) {
+        return finish(error.message);
+      }
+    }
+    const result = await sendForApproval(env, { id: sourceId, author, account, content, imageFile, preview: true, v2: true });
+    if (result.duplicate) return finish('この投稿はすでに申請済みか、送信中です。');
+    if (result.error) return finish(result.error);
+    await finish(`${discordAccount(account)}への投稿を承認チャンネルに送りました。`);
+    await fetch(`https://discord.com/api/v10/channels/${interaction.channel_id}/messages/${interaction.message.id}`, {
+      method: 'PATCH', redirect: 'manual', signal: AbortSignal.timeout(3000),
+      headers: { authorization: `Bot ${env.DISCORD_BOT_TOKEN.trim()}`, 'content-type': 'application/json' },
+      body: JSON.stringify(card(`申請済み｜${discordAccount(account)}`, '承認担当者の確認を待っています。'))
+    }).catch(() => {});
+  } catch (error) {
+    console.error('Mention submission failed', sourceId, error.message);
+    await finish('申請の結果を確認できません。承認チャンネルで状況を確認してください。');
+  }
+}
+
+async function sendForApproval(env, { id, author, account, content, imageUrl, imageFile, preview = false, v2 = false, eventId, kind }) {
+  const countdown = v2 ? await resolveCountdown(env, { id, account, content }, eventId) : null;
   const insert = env.DB.prepare('INSERT INTO posts (id, account, content, status, author_id) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING RETURNING id');
-  const saved = await insert.bind(id, account, content, 'pending', author).first();
+  const post = insert.bind(id, account, content, 'pending', author);
+  let saved;
+  if (eventId) {
+    await eventLinksTable(env.DB);
+    const [result] = await env.DB.batch([
+      post, env.DB.prepare('INSERT INTO post_event_links (post_id, event_id, template_kind) VALUES (?, ?, ?) ON CONFLICT(post_id) DO NOTHING').bind(id, eventId, kind)
+    ]);
+    saved = result.results?.[0];
+  } else {
+    saved = await post.first();
+  }
   if (!saved) return { duplicate: true };
 
   const filename = imageFile && `post.${imageFile.extension}`;
   const embedUrl = filename ? `attachment://${filename}` : imageUrl;
-  const payload = {
+  const payload = v2 ? {
+    ...reviewCard({
+      id, author, account, content, image: embedUrl, schedule: schedulePreview(countdown),
+      needsEvent: countdown.days > 0 && !countdown.date
+    }),
+    nonce: id, enforce_nonce: true, allowed_mentions: { parse: [] }
+  } : {
     content: `📝 投稿申請｜${account === 'main' ? 'メイン' : 'サブ'}\n申請者: <@${author}>\n\n${content}`,
     allowed_mentions: { parse: [] },
     embeds: embedUrl ? [{ title: IMAGE_LABEL, image: { url: embedUrl } }] : [],
@@ -368,7 +542,7 @@ async function sendForApproval(env, { id, author, account, content, imageUrl, im
   return { error: `承認チャンネルに送れませんでした（HTTP ${approval.status}）。Botの権限とチャンネル設定を確認してください。` };
 }
 
-async function sendTemplate(interaction, env, content, imageUrls) {
+async function sendTemplate(interaction, env, content, imageUrls, { id, kind, eventId }) {
   let imageFile;
   if (imageUrls.length) {
     try {
@@ -380,14 +554,15 @@ async function sendTemplate(interaction, env, content, imageUrls) {
   }
   try {
     const result = await sendForApproval(env, {
-      id: interaction.message.id, author: interaction.member.user.id, account: 'main', content, imageFile, preview: true
+      id: id ?? interaction.message.id, author: interaction.member.user.id, account: 'main', content, imageFile,
+      preview: true, v2: Boolean(env.DISCORD_INTAKE_CHANNEL_ID), kind, eventId
     });
     if (result.duplicate) return;
     if (result.error) {
       await editMessage(interaction, { content: result.error });
       return;
     }
-    await editMessage(interaction, { content: 'メインアカウントの投稿を承認チャンネルに送りました。', components: [] });
+    await editMessage(interaction, { content: 'メインアカウントの投稿を承認チャンネルに送りました。', components: [panelBack()] });
   } catch (error) {
     console.error('Template submission failed', interaction.id, error.message);
     await editMessage(interaction, { content: '送信結果を確認できません。承認チャンネルを確認してください。', components: [] });
@@ -395,71 +570,163 @@ async function sendTemplate(interaction, env, content, imageUrls) {
 }
 
 function handleTemplatePreview(interaction, env, ctx) {
-  const action = interaction.data.custom_id;
+  const [, operation, id, kind, eventId] = interaction.data.custom_id.split(':');
+  const context = id ? `:${id}${kind && eventId ? `:${kind}:${eventId}` : ''}` : '';
   const preview = interaction.message?.embeds?.find(embed => embed.title === '投稿プレビュー｜メイン');
   const content = preview?.description;
   if (!content) return response(ephemeral('プレビューを開き直してください。'));
   const image = interaction.message.embeds.find(embed => embed.title === '添付画像')?.image;
   const urls = [...new Set([discordImageUrl(image?.url), discordImageUrl(image?.proxy_url)].filter(Boolean))];
-  if (action === 'template:edit') return showModal(templateEditForm(content, Boolean(image)));
-  if (action === 'template:cancel') return updateMessage({ content: 'プレビューを閉じました。', embeds: [], components: [] });
-  if (action === 'template:remove-image') return updateMessage(templatePreview(content, twitterText.parseTweet(content)));
-  if (action === 'template:edit-submit') {
+  if (operation === 'edit') return showModal(templateEditForm(content, Boolean(image), context));
+  if (operation === 'cancel') return updateMessage(panelHome());
+  if (operation === 'remove-image') return updateMessage(templatePreview(content, twitterText.parseTweet(content), undefined, '', context));
+  if (operation === 'edit-submit') {
     const fields = modalFields(interaction.data.components);
     if (!fields.body || fields.body.length > 1500) return response(ephemeral('投稿本文を確認してください。'));
     const attachment = interaction.data.resolved?.attachments?.[fields.image];
     const issue = fields.image ? attachmentImageError(attachment) : null;
     const imageUrl = fields.image && !issue ? discordImageUrl(attachment.url) ?? discordImageUrl(attachment.proxy_url) : urls[0];
     const notice = issue?.[1] ?? (fields.image && !imageUrl ? '添付画像のリンクを取得できませんでした。' : '');
-    return updateMessage(templatePreview(fields.body, twitterText.parseTweet(fields.body), imageUrl, notice));
+    return updateMessage(templatePreview(fields.body, twitterText.parseTweet(fields.body), imageUrl, notice, context));
   }
   if (!twitterText.parseTweet(content).valid) return response(ephemeral('「本文・画像を編集」から投稿条件を満たすように修正してください。'));
   if (!env.DISCORD_BOT_TOKEN?.trim() || !env.DISCORD_APPROVAL_CHANNEL_ID?.trim()) return response(ephemeral('Botまたは承認チャンネルの設定が不足しています。'));
   if (image && (!urls.length || !env.BUFFER_ORGANIZATION_ID?.trim())) return response(ephemeral('画像またはBufferの画像投稿設定を確認してください。'));
-  ctx.waitUntil(sendTemplate(interaction, env, content, urls).catch(error => console.error('Template response failed', interaction.id, error.message)));
+  ctx.waitUntil(sendTemplate(interaction, env, content, urls, { id, kind, eventId }).catch(error => console.error('Template response failed', interaction.id, error.message)));
   return response({ type: 6 });
 }
-async function handleDecision(interaction, env, id, status, imageUrls) {
+async function handleDecision(interaction, env, id, status, imageUrls, reason) {
   const changed = await env.DB.prepare("UPDATE posts SET status = ? WHERE id = ? AND status = 'pending' RETURNING id, account, content").bind(status, id).first();
   if (!changed) return;
   if (status === 'rejected') {
-    await editMessage(interaction, { content: `↩️ 差し戻しました。\n\n${changed.content}`, components: [] });
+    await editDecisionMessage(interaction, '差し戻しました', [reason && `理由：${reason}`, changed.content].filter(Boolean).join('\n\n'));
     return;
   }
   await processApproval(interaction, changed, env, imageUrls);
+}
+function approvalAttachmentUrls(message) {
+  const preview = message?.embeds?.find(embed => embed.title === IMAGE_LABEL && embed.type === 'rich')?.image;
+  const gallery = message?.components?.flatMap(top => top.components ?? []).find(item => item.type === 12)?.items?.[0]?.media;
+  const attachment = message?.attachments?.find(file => ['post.png', 'post.jpg'].includes(file.filename));
+  return [...new Set([
+    discordImageUrl(attachment?.url), discordImageUrl(attachment?.proxy_url),
+    discordImageUrl(gallery?.url), discordImageUrl(gallery?.proxy_url),
+    discordImageUrl(preview?.url), discordImageUrl(preview?.proxy_url)
+  ].filter(Boolean))];
+}
+
+async function handleEventChoice(interaction, env, id, operation) {
+  const post = await env.DB.prepare("SELECT id, author_id, account, content FROM posts WHERE id = ? AND status = 'pending'").bind(id).first();
+  if (!post) return;
+  await eventsTable(env.DB);
+  let choices;
+  if (operation === 'event') {
+    const eventId = interaction.data.values?.[0] ?? '';
+    const event = await env.DB.prepare('SELECT id FROM events WHERE id = ?').bind(eventId).first();
+    if (event) {
+      await eventLinksTable(env.DB);
+      await env.DB.prepare(`INSERT INTO post_event_links (post_id, event_id)
+        SELECT id, ? FROM posts WHERE id = ? AND status = 'pending'
+        ON CONFLICT(post_id) DO UPDATE SET event_id = excluded.event_id`).bind(eventId, id).run();
+    }
+  } else {
+    const result = await env.DB.prepare('SELECT id, name, event_date AS date FROM events ORDER BY event_date DESC, id DESC LIMIT 25').all();
+    choices = result.results.map(event => ({ label: event.name.slice(0, 100), value: event.id, description: event.date }));
+  }
+  const countdown = await resolveCountdown(env, post);
+  const schedule = choices?.length === 0 ? '要確認｜広報パネルでイベントを登録してください' : schedulePreview(countdown);
+  await editMessage(interaction, {
+    ...(interaction.message.flags & COMPONENTS_V2 ? {} : { content: null, embeds: [] }),
+    ...reviewCard({
+      id, account: post.account, author: post.author_id, content: post.content, image: approvalAttachmentUrls(interaction.message)[0],
+      schedule, needsEvent: countdown.days > 0 && !countdown.date, choices
+    })
+  });
+}
+function editDecisionMessage(interaction, heading, content, controls = []) {
+  if (interaction.message?.flags & COMPONENTS_V2) return editMessage(interaction, card(heading, content, { controls }));
+  return editMessage(interaction, { content: `${heading}\n\n${content}`, components: controls });
 }
 async function processApproval(interaction, post, env, imageUrls) {
   const channel = post.account === 'main' ? env.BUFFER_MAIN_CHANNEL_ID : env.BUFFER_SUB_CHANNEL_ID;
   if (!env.BUFFER_API_KEY?.trim() || !channel?.trim()) {
     await env.DB.prepare("UPDATE posts SET status = 'pending' WHERE id = ? AND status = 'processing'").bind(post.id).run();
     const account = post.account === 'main' ? 'メイン' : 'サブ';
-    await editMessage(interaction, { content: `⚠️ ${account}のBuffer設定が不足しています。設定後、もう一度承認してください。\n\n${post.content}` });
+    const detail = `${account}のBuffer設定が不足しています。設定後、もう一度承認してください。`;
+    if (interaction.message?.flags & COMPONENTS_V2) {
+      const review = interaction.message.components?.[0];
+      await editMessage(interaction, {
+        flags: COMPONENTS_V2,
+        components: [{ ...review, components: [{ type: 10, content: detail }, ...review.components] }]
+      });
+    } else {
+      await editMessage(interaction, { content: `⚠️ ${detail}\n\n${post.content}` });
+    }
+    return;
+  }
+  let countdown;
+  let plan;
+  try {
+    countdown = await resolveCountdown(env, post);
+    plan = await publicationPlan(post, env, countdown);
+  } catch (error) {
+    await env.DB.prepare("UPDATE posts SET status = 'pending' WHERE id = ? AND status = 'processing'").bind(post.id).run();
+    console.error('Schedule preparation failed', post.id, error.name);
+    await editMessage(interaction, interaction.message?.flags & COMPONENTS_V2
+      ? { flags: COMPONENTS_V2, components: [{ type: 10, content: '予約日時の計算に失敗しました。もう一度承認してください。' }, ...interaction.message.components] }
+      : { content: `予約日時の計算に失敗しました。もう一度承認してください。\n\n${post.content}` });
+    return;
+  }
+  if (plan.issue) {
+    await env.DB.prepare("UPDATE posts SET status = 'pending', error = ? WHERE id = ? AND status = 'processing'").bind(plan.issue, post.id).run();
+    const controls = countdown.days > 0 && !countdown.date ? [row(
+      button(`schedule:pick:${post.id}`, 'イベントを選ぶ', 1),
+      button(`reject:${post.id}`, '差し戻す', 4)
+    )] : [row(button(`reject:${post.id}`, '差し戻す', 4))];
+    await editDecisionMessage(interaction, `公開日時の確認が必要です。\n${plan.issue}`, post.content, controls);
     return;
   }
   const assets = [];
   if (imageUrls.length) {
     try {
       const image = await downloadDiscordImage(imageUrls);
-      assets.push({ image: { id: await uploadImage(image, env) } });
+      const budget = env.GEMINI_MODEL?.trim() && env.GEMINI_API_KEY?.trim() ? 9500 : undefined;
+      assets.push({ image: { id: await uploadImage(image, env, budget) } });
     } catch (error) {
       const code = error instanceof ImageTransferError ? error.code : 'image_transfer_failed';
       const detail = error instanceof ImageTransferError ? error.message : '画像の処理中にエラーが発生しました。';
       console.warn('Image transfer failed', post.id, code);
       await env.DB.prepare("UPDATE posts SET status = 'rejected', error = ? WHERE id = ?").bind(code, post.id).run();
-      await editMessage(interaction, { content: `⚠️ 予約していません。${detail}\n\n${post.content}`, components: [] });
+      await editDecisionMessage(interaction, `⚠️ 予約していません。${detail}`, post.content);
       return;
     }
   }
-  let id;
+  let scheduled;
+  if (plan.dueAt) {
+    await bookingSlotsTable(env.DB);
+    const slot = Date.parse(plan.dueAt) > Date.now() && await env.DB.prepare(`INSERT INTO post_booking_slots (post_id, account, due_at)
+      VALUES (?, ?, ?) ON CONFLICT DO NOTHING RETURNING post_id`).bind(post.id, post.account, plan.dueAt).first();
+    if (!slot) {
+      const issue = '予定時刻が過ぎたか、同じ枠を別の投稿が使用しています。';
+      await env.DB.prepare("UPDATE posts SET status = 'pending', error = ? WHERE id = ? AND status = 'processing'").bind(issue, post.id).run();
+      await editDecisionMessage(interaction, '公開日時の確認が必要です。', `${issue}\n\n${post.content}`, [row(
+        ...(countdown.days ? [] : [button(`approve:${post.id}${imageUrls.length ? ':image' : ''}`, '予約枠を選び直す', 1)]),
+        button(`reject:${post.id}`, '差し戻す', 4)
+      )]);
+      return;
+    }
+  }
   try {
-    id = await bufferPost(post, env, assets);
-    await env.DB.prepare("UPDATE posts SET status = 'queued', buffer_id = ? WHERE id = ?").bind(id, post.id).run();
+    scheduled = await bufferPost(post, env, assets, plan.dueAt);
+    await env.DB.prepare("UPDATE posts SET status = 'queued', buffer_id = ?, error = NULL WHERE id = ?").bind(scheduled.id, post.id).run();
   } catch (error) {
     await env.DB.prepare("UPDATE posts SET status = 'unknown', error = ? WHERE id = ?").bind(String(error.message).slice(0, 500), post.id).run();
-    await editMessage(interaction, { content: `⚠️ Bufferへの登録結果を確認できません。重複投稿を防ぐため再送しません。Buffer側を確認してください。\n\n${post.content}`, components: [] });
+    await editDecisionMessage(interaction, '⚠️ Bufferへの登録結果を確認できません。Buffer側を確認してください。', post.content);
     return;
   }
-  await editMessage(interaction, { content: `✅ Bufferのキューに登録しました（${post.account === 'main' ? 'メイン' : 'サブ'}）。\n\n${post.content}`, components: [] });
+  const dueAt = scheduled.dueAt ?? plan.dueAt;
+  const detail = dueAt && Number.isFinite(Date.parse(dueAt)) ? `${displayTime(dueAt)} JST（${plan.reason}）\n\n${post.content}` : post.content;
+  await editDecisionMessage(interaction, `✅ Bufferのキューに登録しました（${discordAccount(post.account)}）。`, detail);
 }
 export default { async fetch(request, env, ctx) {
   if (request.method !== 'POST' || new URL(request.url).pathname !== '/interactions') return new Response('Not found', { status: 404 });
@@ -473,12 +740,67 @@ export default { async fetch(request, env, ctx) {
   if (i.type === 1) return response({ type: 1 });
   if (!env.DISCORD_GUILD_ID || i.guild_id !== env.DISCORD_GUILD_ID) return response(ephemeral('このサーバーでは利用できません。'));
   const action = i.data?.custom_id ?? '';
+  if (i.type === 2 && i.data?.name === '広報パネル') {
+    const install = i.data.options?.some(option => option.name === '設置' && option.value === true);
+    if (!install) return privateMessage(panelHome());
+    if (!(BigInt(i.member?.permissions ?? '0') & 40n)) return response(ephemeral('パネルの設置にはサーバー管理権限が必要です。'));
+    if (!env.DISCORD_BOT_TOKEN?.trim()) return response(ephemeral('Bot Tokenが設定されていません。'));
+    ctx.waitUntil(installPanel(i, env).catch(async error => {
+      console.error('Panel installation failed', error.name);
+      await editMessage(i, { content: '設置の結果を確認できませんでした。チャンネルを確認してください。' });
+    }));
+    return response({ type: 5, data: { flags: 64 } });
+  }
+  if (i.type === 3 && action === 'panel:open') return privateMessage(panelHome());
+  if (i.type === 3 && action === 'panel:home') return updateMessage(panelHome());
+  if (i.type === 3 && action === 'panel:templates') return updateMessage({
+    content: '**テンプレート**\n作成する投稿を選んでください。',
+    embeds: [], components: [templateButtons('template:new'), row(button('panel:events', '登録済みイベントから作る')), panelBack()]
+  });
+  if (i.type === 3 && action === 'panel:posts') {
+    ctx.waitUntil(showPostStatuses(i, env).catch(() => editMessage(i, {
+      content: '投稿状況を取得できませんでした。', embeds: [], components: [row(button('panel:posts', '再試行')), panelBack()]
+    })));
+    return response({ type: 6 });
+  }
+  const eventChoice = i.type === 3 && /^schedule:(pick|event):(\d+)$/.exec(action);
+  if (eventChoice) {
+    if (!isApprover(i, env)) return response(ephemeral('承認担当ロールが必要です。'));
+    ctx.waitUntil(handleEventChoice(i, env, eventChoice[2], eventChoice[1]).catch(error => console.error('Event choice failed', error.name)));
+    return response({ type: 6 });
+  }
+  const intake = i.type === 3 && /^intake:(main|sub):(\d+):(\d+)$/.exec(action);
+  if (intake) {
+    const [, account, sourceId, author] = intake;
+    if (i.member?.user?.id !== author) return response(ephemeral('投稿者本人が投稿先を選択してください。'));
+    if (!env.DISCORD_INTAKE_CHANNEL_ID || i.channel_id !== env.DISCORD_INTAKE_CHANNEL_ID.trim() ||
+        i.message?.author?.id !== i.application_id || i.message?.message_reference?.message_id !== sourceId) {
+      return response(ephemeral('元の投稿に付いたボタンから選択してください。'));
+    }
+    if (!env.DISCORD_BOT_TOKEN?.trim() || !env.DISCORD_APPROVAL_CHANNEL_ID?.trim()) return response(ephemeral('Botまたは承認チャンネルの設定が不足しています。'));
+    ctx.waitUntil(submitMention(i, env, { account, sourceId, author }).catch(error => console.error('Mention response failed', sourceId, error.name)));
+    return response({ type: 5, data: { flags: 64 } });
+  }
   if (i.type === 2 && i.data?.name === 'イベント登録' && !i.data.options?.length) return showModal(eventForm());
   if (i.type === 3 && ['event:new', 'event:retry'].includes(action)) {
     return showModal(eventForm(action === 'event:retry' ? eventFromMessage(i.message) : undefined));
   }
   const eventCommand = i.type === 2 && ['イベント登録', 'イベント一覧', 'イベント削除'].includes(i.data?.name);
   const eventFormSubmit = i.type === 5 && action === 'event:register';
+  if (eventFormSubmit) {
+    const fields = modalFields(i.data.components);
+    const date = eventDateFromInput(fields.date ?? '');
+    const ready = Boolean(fields.name && fields.name.length <= 100 && (fields.place?.length ?? 0) <= 100 && date);
+    const data = {
+      content: ready ? 'この開催日で登録しますか？（日本時間）' : 'イベント名と開催日を確認してください。',
+      embeds: [{ title: '登録するイベント', fields: eventFields({ ...fields, date: date ?? fields.date }) }],
+      components: [row(
+        ...(ready ? [button('event:save', 'この日で登録', 1)] : []),
+        button('event:retry', '入力を修正')
+      ), panelBack()]
+    };
+    return i.message ? updateMessage(data) : privateMessage(data);
+  }
   const deleteConfirmation = i.type === 3 && /^event:confirm-delete:\d+$/.test(action);
   if (deleteConfirmation) {
     return updateMessage({
@@ -486,8 +808,8 @@ export default { async fetch(request, env, ctx) {
       components: [row(button(action.replace('confirm-delete', 'delete'), '削除する', 4), button('event:page:1', '一覧へ戻る'))]
     });
   }
-  const eventNavigation = i.type === 3 && (action === 'event:select' || /^event:(page|delete):\d+$/.test(action));
-  if (eventCommand || eventFormSubmit || eventNavigation) {
+  const eventNavigation = i.type === 3 && (['event:select', 'event:save', 'panel:events'].includes(action) || /^event:(page|delete):\d+$/.test(action));
+  if (eventCommand || eventNavigation) {
     ctx.waitUntil(handleEventCommand(i, env).catch(error => console.error('Event response failed', i.id, error.message)));
     return response(eventNavigation ? { type: 6 } : { type: 5, data: { flags: 64 } });
   }
@@ -500,23 +822,26 @@ export default { async fetch(request, env, ctx) {
     });
   }
   if (i.type === 3 && /^(event:template|template:new):/.test(action)) {
-    const kind = action.split(':')[2];
+    const [, , kind, eventId] = action.split(':');
     if (!Object.hasOwn(TEMPLATES, kind)) return response(ephemeral('テンプレートを確認してください。'));
-    return showModal(templateForm(kind, action.startsWith('event:') ? eventFromMessage(i.message) : undefined));
+    return showModal(templateForm(kind, action.startsWith('event:') ? eventFromMessage(i.message) : undefined, eventId));
   }
-  if ((i.type === 3 && ['template:send', 'template:edit', 'template:remove-image', 'template:cancel'].includes(action)) ||
-      (i.type === 5 && action === 'template:edit-submit')) {
+  const [, templateAction] = action.split(':');
+  if (action.startsWith('template:') && ((i.type === 3 && ['send', 'edit', 'remove-image', 'cancel'].includes(templateAction)) ||
+      (i.type === 5 && templateAction === 'edit-submit'))) {
     return handleTemplatePreview(i, env, ctx);
   }
   if (i.type === 5 && action.startsWith('template:')) {
-    const kind = action.slice('template:'.length);
+    const [, kind, eventId] = action.split(':');
     if (!Object.hasOwn(TEMPLATES, kind)) return response(ephemeral('テンプレートを確認してください。'));
     const fields = modalFields(i.data.components);
     if (!fields.name) return response(ephemeral('イベント名を入力してください。'));
     const content = templateText(kind, fields);
     if (content.length > 1500) return response(ephemeral('入力内容を短くして再作成してください。'));
     const length = twitterText.parseTweet(content);
-    return privateMessage(templatePreview(content, length, undefined, length.valid ? '' : '投稿条件を満たしていません。「本文・画像を編集」から修正できます。'));
+    const context = i.id ? `:${i.id}${eventId ? `:${kind}:${eventId}` : ''}` : '';
+    const preview = templatePreview(content, length, undefined, length.valid ? '' : '投稿条件を満たしていません。「本文・画像を編集」から修正できます。', context);
+    return i.message ? updateMessage(preview) : privateMessage(preview);
   }
   if (i.type === 2 && i.data?.name === '投稿申請') {
     const opts = Object.fromEntries((i.data.options || []).map(o => [o.name, o.value]));
@@ -572,22 +897,23 @@ export default { async fetch(request, env, ctx) {
     }));
     return response({ type: 5 });
   }
-  if (i.type === 3) {
-    const match = /^(approve|reject):(\d+)(:image)?$/.exec(i.data?.custom_id || '');
+  if (i.type === 3 || i.type === 5) {
+    const match = i.type === 3 ? /^(approve|reject):(\d+)(:image)?$/.exec(action) : /^(reject-note):(\d+)$/.exec(action);
     if (!match) return response(ephemeral('不明な操作です。'));
-    if (!env.DISCORD_APPROVER_ROLE_ID || !i.member?.roles?.includes(env.DISCORD_APPROVER_ROLE_ID)) return response(ephemeral('承認担当ロールが必要です。'));
+    if (!isApprover(i, env)) return response(ephemeral('承認担当ロールが必要です。'));
+    if (i.type === 3 && match[1] === 'reject' && (i.message?.flags & COMPONENTS_V2)) {
+      return showModal({ custom_id: `reject-note:${match[2]}`, title: '投稿を差し戻す', components: [{
+        type: 18, label: '差し戻しの理由', component: { type: 4, style: 2, custom_id: 'reason', max_length: 300, required: true }
+      }] });
+    }
+    const reason = i.type === 5 ? modalFields(i.data.components).reason : undefined;
+    if (i.type === 5 && !reason) return response(ephemeral('差し戻しの理由を入力してください。'));
     const status = match[1] === 'approve' ? 'processing' : 'rejected';
-    const preview = i.message?.embeds?.find(embed => embed.title === IMAGE_LABEL && embed.type === 'rich');
-    const uploadedImage = i.message?.attachments?.find(attachment => ['post.png', 'post.jpg'].includes(attachment.filename));
-    const imageUrls = match[3] ? [...new Set([
-      discordImageUrl(preview?.image?.url),
-      discordImageUrl(preview?.image?.proxy_url),
-      discordImageUrl(uploadedImage?.url)
-    ].filter(Boolean))] : [];
+    const imageUrls = match[3] ? approvalAttachmentUrls(i.message) : [];
     if (status === 'processing' && match[3] && (!imageUrls.length || !env.BUFFER_ORGANIZATION_ID || !env.BUFFER_API_KEY)) {
       return response(ephemeral('画像またはBufferの画像投稿設定を確認してください。'));
     }
-    ctx.waitUntil(handleDecision(i, env, match[2], status, imageUrls).catch(error => {
+    ctx.waitUntil(handleDecision(i, env, match[2], status, imageUrls, reason).catch(error => {
       console.error('Post decision failed', match[2], error.message);
     }));
     return response({ type: 6 });

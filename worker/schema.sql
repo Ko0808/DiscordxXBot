@@ -17,3 +17,16 @@ CREATE TABLE IF NOT EXISTS events (
   created_by TEXT NOT NULL,
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS post_event_links (
+  post_id TEXT PRIMARY KEY REFERENCES posts(id) ON DELETE CASCADE,
+  event_id TEXT NOT NULL,
+  template_kind TEXT
+);
+
+CREATE TABLE IF NOT EXISTS post_booking_slots (
+  post_id TEXT PRIMARY KEY REFERENCES posts(id) ON DELETE CASCADE,
+  account TEXT NOT NULL,
+  due_at TEXT NOT NULL,
+  UNIQUE (account, due_at)
+);

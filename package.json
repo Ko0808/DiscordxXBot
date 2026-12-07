@@ -5,12 +5,14 @@
   "type": "module",
   "scripts": {
     "start": "node server.js",
+    "gateway": "node --env-file-if-exists=.env gateway.js",
     "test": "node --test"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22.13.0"
   },
   "dependencies": {
+    "discord.js": "14.25.1",
     "twitter-text": "3.1.0"
   }
 }

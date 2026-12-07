@@ -56,7 +56,7 @@ test('本人の最新メッセージを承認チャンネルに送り、応答�
   const env = {
     DISCORD_PUBLIC_KEY: publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('hex'),
     DISCORD_GUILD_ID: '123', DISCORD_BOT_TOKEN: 'token', DISCORD_APPROVAL_CHANNEL_ID: '200', BUFFER_ORGANIZATION_ID: 'org',
-    DB: { prepare: () => ({ bind: (...args) => ({ run: async () => { saved = args; } }) }) }
+    DB: { prepare: () => ({ bind: (...args) => ({ first: async () => { saved = args; return { id: args[0] }; } }) }) }
   };
   const interaction = { id: '300', type: 2, channel_id: '100', guild_id: '123', application_id: '456', token: 'test',
     member: { user: { id: '789' } }, data: { name: '投稿申請', options: [{ name: '投稿先', value: 'main' }] } };
@@ -92,20 +92,76 @@ test('テンプレートから文章を作成し、長すぎる場合は申請�
     };
     const result = await runInteraction(signedInteraction(privateKey, submission), env);
     assert.equal(result.data.flags, 64);
-    assert.match(result.data.content, /焼き菓子イベント/);
-    assert.match(result.data.content, /日時：12月20日/);
+    assert.match(result.data.embeds[0].description, /焼き菓子イベント/);
+    assert.match(result.data.embeds[0].description, /日時：12月20日/);
+    assert.equal(result.data.components[0].components[0].disabled, false);
     submission.data.components[2].components[0].value = '長'.repeat(300);
     const longResult = await runInteraction(signedInteraction(privateKey, submission), env);
     assert.match(longResult.data.content, /投稿条件を満たしていません/);
+    assert.equal(longResult.data.components[0].components[0].disabled, true);
   }
 });
 
-test('イベントを登録、一覧表示し、登録者だけが削除できる', async t => {
+test('非公開プレビューで編集した画像付き投稿を一度だけ承認に送る', async t => {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const imageUrl = 'https://cdn.discordapp.com/ephemeral-attachments/100/200/photo.png';
+  const imageBytes = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const queued = [];
+  const saved = new Map();
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url === imageUrl) return new Response(imageBytes);
+    if (url === 'https://discord.com/api/v10/channels/200/messages') {
+      const file = options.body.get('files[0]');
+      assert.deepEqual(new Uint8Array(await file.arrayBuffer()), imageBytes);
+      queued.push(JSON.parse(options.body.get('payload_json')));
+      return Response.json({});
+    }
+    assert.equal(url, 'https://discord.com/api/v10/webhooks/456/test/messages/@original');
+    return Response.json({});
+  });
+  const env = {
+    DISCORD_PUBLIC_KEY: publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('hex'),
+    DISCORD_GUILD_ID: '123', DISCORD_BOT_TOKEN: 'token', DISCORD_APPROVAL_CHANNEL_ID: '200', BUFFER_ORGANIZATION_ID: 'org',
+    DB: { prepare: () => ({ bind: (id, account, content) => ({
+      first: async () => {
+        if (saved.has(id)) return null;
+        saved.set(id, { account, content });
+        return { id };
+      }
+    }) }) }
+  };
+  const interaction = { id: '400', guild_id: '123', application_id: '456', token: 'test', member: { user: { id: '789' } } };
+  const rawPreview = await runInteraction(signedInteraction(privateKey, { ...interaction, type: 5, data: {
+    custom_id: 'template:announcement', components: [{ type: 18, component: { custom_id: 'name', value: '試食会' } }]
+  } }), env);
+  const preview = { id: '500', ...rawPreview.data };
+  const edit = await runInteraction(signedInteraction(privateKey, { ...interaction, type: 3, message: preview, data: { custom_id: 'template:edit' } }), env);
+  assert.equal(edit.type, 9);
+  assert.equal(edit.data.components[1].component.type, 19);
+  const edited = await runInteraction(signedInteraction(privateKey, { ...interaction, type: 5, message: preview, data: {
+    custom_id: edit.data.custom_id,
+    components: [
+      { type: 18, component: { custom_id: 'body', value: '試食会の受付を始めました' } },
+      { type: 18, component: { custom_id: 'image', values: ['200'] } }
+    ],
+    resolved: { attachments: { 200: { url: imageUrl, filename: 'photo.png', size: imageBytes.length, content_type: 'image/png' } } }
+  } }), env);
+  assert.equal(edited.type, 7);
+  assert.equal(edited.data.embeds[1].image.url, imageUrl);
+  const send = { ...interaction, type: 3, message: { ...preview, ...edited.data }, data: { custom_id: 'template:send' } };
+  await Promise.all([send, { ...send, id: '401' }].map(item => runInteraction(signedInteraction(privateKey, item), env)));
+  assert.equal(queued.length, 1);
+  assert.equal(queued[0].embeds[0].image.url, 'attachment://post.png');
+  assert.equal(queued[0].components[0].components[0].custom_id, 'approve:500:image');
+  assert.deepEqual(saved.get('500'), { account: 'main', content: '試食会の受付を始めました' });
+});
+
+test('イベントを登録、一覧表示し、権限のある利用者が削除できる', async t => {
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
   const events = new Map();
   let reply;
   t.mock.method(globalThis, 'fetch', async (url, options) => {
-    reply = JSON.parse(options.body).content;
+    reply = JSON.parse(options.body);
     return new Response('{}');
   });
   const env = {
@@ -115,11 +171,12 @@ test('イベントを登録、一覧表示し、登録者だけが削除でき�
       run: async () => {},
       bind: (...args) => ({
         run: async () => {
-          if (sql.startsWith('INSERT')) events.set(args[0], { id: args[0], name: args[1], event_date: args[2], location: args[3], created_by: args[4] });
+          if (sql.startsWith('INSERT')) events.set(args[0], { id: args[0], name: args[1], date: args[2], place: args[3], created_by: args[4] });
         },
-        all: async () => ({ results: [...events.values()].slice(args[0], args[0] + 8) }),
+        all: async () => ({ results: [...events.values()].slice(args[0], args[0] + 9) }),
         first: async () => {
           const event = events.get(args[0]);
+          if (sql.startsWith('SELECT')) return event;
           if (!event || (event.created_by !== args[1] && args[2] !== 1)) return null;
           events.delete(args[0]);
           return { name: event.name };
@@ -132,18 +189,32 @@ test('イベントを登録、一覧表示し、登録者だけが削除でき�
     member: { user: { id: user }, roles: [] }, data: { name, options }
   });
   const options = [{ name: 'イベント名', value: '試食会' }, { name: '開催日', value: '2026-02-30' }];
+  const modal = await runInteraction(signedInteraction(privateKey, command('イベント登録')), env);
+  assert.equal(modal.type, 9);
   assert.deepEqual(await runInteraction(signedInteraction(privateKey, command('イベント登録', options)), env), { type: 5, data: { flags: 64 } });
-  assert.match(reply, /開催日を確認/);
+  assert.match(reply.content, /開催日を確認/);
   assert.equal(events.size, 0);
-  options[1].value = '2026-12-20';
-  await runInteraction(signedInteraction(privateKey, command('イベント登録', options)), env);
-  assert.match(reply, /登録しました/);
+  const registration = { ...command('イベント登録'), type: 5, data: { custom_id: modal.data.custom_id, components: [
+    { type: 18, component: { custom_id: 'name', value: '試食会' } },
+    { type: 18, component: { custom_id: 'date', value: '2026-12-20' } },
+    { type: 18, component: { custom_id: 'place', value: 'ホール' } }
+  ] } };
+  await runInteraction(signedInteraction(privateKey, registration), env);
+  assert.match(reply.embeds[0].title, /登録しました/);
   await runInteraction(signedInteraction(privateKey, command('イベント一覧')), env);
-  assert.match(reply, /2026-12-20 試食会.*300/);
+  assert.deepEqual(reply.components[0].components[0].options[0], { label: '試食会', value: '300', description: '2026-12-20 ・ ホール' });
+  const select = { ...command('イベント一覧'), type: 3, data: { custom_id: 'event:select', values: ['300'] } };
+  assert.deepEqual(await runInteraction(signedInteraction(privateKey, select), env), { type: 6 });
+  const pickTemplate = { ...select, message: reply, data: { custom_id: 'event:template:announcement' } };
+  const form = await runInteraction(signedInteraction(privateKey, pickTemplate), env);
+  assert.deepEqual(form.data.components.slice(0, 3).map(label => label.component.value), ['試食会', '2026-12-20', 'ホール']);
   await runInteraction(signedInteraction(privateKey, command('イベント削除', [{ name: 'id', value: '300' }], 'other')), env);
-  assert.match(reply, /権限がありません/);
-  await runInteraction(signedInteraction(privateKey, command('イベント削除', [{ name: 'id', value: '300' }])), env);
-  assert.match(reply, /削除しました/);
+  assert.match(reply.content, /権限がありません/);
+  const confirmation = await runInteraction(signedInteraction(privateKey, { ...select, data: { custom_id: 'event:confirm-delete:300' } }), env);
+  assert.equal(confirmation.type, 7);
+  assert.equal(events.size, 1);
+  await runInteraction(signedInteraction(privateKey, { ...select, data: { custom_id: confirmation.data.components[0].components[0].custom_id } }), env);
+  assert.match(reply.content, /削除しました/);
   assert.equal(events.size, 0);
 });
 
@@ -247,7 +318,8 @@ test('承認時はDiscordの画像を取得し、Bufferのアップロード結�
 
   uploadStatus = 403;
   queued = undefined;
-  assert.deepEqual(await runInteraction(signedInteraction(privateKey, approval), env), { type: 6 });
+  const uploadedApproval = { ...approval, message: { attachments: [{ filename: 'post.png', url: proxy }] } };
+  assert.deepEqual(await runInteraction(signedInteraction(privateKey, uploadedApproval), env), { type: 6 });
   assert.equal(queued, undefined);
   assert.match(reply, /予約していません。Bufferが画像を受け付けませんでした（HTTP 403）。.*assets:write/);
 });

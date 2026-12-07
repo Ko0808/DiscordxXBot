@@ -14,7 +14,32 @@ try {
     $uri = "https://discord.com/api/v10/applications/$applicationId/guilds/$guildId/commands"
     foreach ($command in $commands) {
         $json = ConvertTo-Json -InputObject $command -Depth 10 -Compress
-        $result = Invoke-RestMethod -Uri $uri -Method Post -Headers $headers -ContentType 'application/json; charset=utf-8' -Body ([System.Text.Encoding]::UTF8.GetBytes($json))
+        $body = [System.Text.Encoding]::UTF8.GetBytes($json)
+        $maxAttempts = 5
+        for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+            try {
+                $result = Invoke-RestMethod -Uri $uri -Method Post -Headers $headers -ContentType 'application/json; charset=utf-8' -Body $body
+                break
+            } catch {
+                $httpResponse = $_.Exception.Response
+                if ([int]$httpResponse.StatusCode -ne 429 -or $attempt -eq $maxAttempts) { throw }
+
+                $details = $_.ErrorDetails.Message | ConvertFrom-Json -ErrorAction SilentlyContinue
+                $retryAfter = $details.retry_after
+                if ($null -eq $retryAfter) {
+                    $retryAfter = $httpResponse.Headers['Retry-After'] | Select-Object -First 1
+                }
+                $seconds = 0.0
+                $validDelay = [double]::TryParse([string]$retryAfter,
+                    [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$seconds)
+                if (!$validDelay -or $seconds -lt 0 -or [double]::IsNaN($seconds) -or [double]::IsInfinity($seconds) -or $seconds -gt 2147483) {
+                    throw
+                }
+                $delay = [int][math]::Ceiling($seconds * 1000 + 100)
+                Write-Host "Discord rate limit. Retrying /$($command.name) in $delay ms."
+                Start-Sleep -Milliseconds $delay
+            }
+        }
         Write-Host "Registered command: /$($result.name)"
     }
 } finally {

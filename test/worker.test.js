@@ -71,6 +71,35 @@ test('本人の最新メッセージを承認チャンネルに送り、応答�
   assert.match(JSON.parse(calls[2].options.body).content, /申請しました/);
 });
 
+test('テンプレートから文章を作成し、長すぎる場合は申請前に知らせる', async () => {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const env = {
+    DISCORD_PUBLIC_KEY: publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('hex'),
+    DISCORD_GUILD_ID: '123'
+  };
+  for (const kind of ['announcement', 'reminder', 'report']) {
+    const command = { type: 2, guild_id: '123', data: { name: 'テンプレート', options: [{ name: '種類', value: kind }] } };
+    const modal = await runInteraction(signedInteraction(privateKey, command), env);
+    assert.equal(modal.type, 9);
+    assert.equal(modal.data.custom_id, `template:${kind}`);
+    const submission = {
+      type: 5, guild_id: '123',
+      data: { custom_id: modal.data.custom_id, components: [
+        { type: 1, components: [{ custom_id: 'name', value: '焼き菓子イベント' }] },
+        { type: 1, components: [{ custom_id: 'date', value: '12月20日' }] },
+        { type: 1, components: [{ custom_id: 'details', value: 'お待ちしています' }] }
+      ] }
+    };
+    const result = await runInteraction(signedInteraction(privateKey, submission), env);
+    assert.equal(result.data.flags, 64);
+    assert.match(result.data.content, /焼き菓子イベント/);
+    assert.match(result.data.content, /日時：12月20日/);
+    submission.data.components[2].components[0].value = '長'.repeat(300);
+    const longResult = await runInteraction(signedInteraction(privateKey, submission), env);
+    assert.match(longResult.data.content, /投稿条件を満たしていません/);
+  }
+});
+
 test('画像申請はDiscordの一時添付とMIMEタイプの省略に対応する', async t => {
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
   const guildId = '123';

@@ -5,6 +5,11 @@ const MAX_IMAGE_BYTES = 5_000_000;
 const IMAGE_LABEL = '投稿申請の添付画像';
 const IMAGE_TYPES = { 'image/jpeg': 'jpg', 'image/png': 'png' };
 const DISCORD_ATTACHMENT_ORIGINS = new Set(['https://cdn.discordapp.com', 'https://media.discordapp.net']);
+const TEMPLATES = {
+  announcement: { title: 'イベント告知', opening: '📢 イベントのお知らせ' },
+  reminder: { title: 'リマインダー', opening: '📅 イベントのお知らせ' },
+  report: { title: 'イベントレポート', opening: '📷 イベントレポート' }
+};
 
 async function latestAuthorMessage(interaction, token) {
   let before = interaction.id;
@@ -303,6 +308,41 @@ export default { async fetch(request, env, ctx) {
   let i; try { i = JSON.parse(new TextDecoder().decode(raw)); } catch { return response({ error: 'Invalid JSON' }, 400); }
   if (i.type === 1) return response({ type: 1 });
   if (!env.DISCORD_GUILD_ID || i.guild_id !== env.DISCORD_GUILD_ID) return response(ephemeral('このサーバーでは利用できません。'));
+  if (i.type === 2 && i.data?.name === 'テンプレート') {
+    const kind = i.data.options?.find(option => option.name === '種類')?.value;
+    const template = TEMPLATES[kind];
+    if (!template || !Object.hasOwn(TEMPLATES, kind)) return response(ephemeral('テンプレートを選択してください。'));
+    const fields = [
+      { id: 'name', label: 'イベント名', required: true, style: 1 },
+      { id: 'date', label: '日時', required: false, style: 1 },
+      { id: 'place', label: '場所', required: false, style: 1 },
+      { id: 'details', label: kind === 'report' ? '内容・感想' : '内容・お知らせ', required: false, style: 2 },
+      { id: 'url', label: 'リンク', required: false, style: 1 }
+    ];
+    return response({ type: 9, data: {
+      custom_id: `template:${kind}`,
+      title: template.title,
+      components: fields.map(field => ({ type: 1, components: [{
+        type: 4, custom_id: field.id, label: field.label, style: field.style,
+        required: field.required, max_length: 500
+      }] }))
+    } });
+  }
+  if (i.type === 5 && i.data?.custom_id?.startsWith('template:')) {
+    const kind = i.data.custom_id.slice('template:'.length);
+    if (!Object.hasOwn(TEMPLATES, kind)) return response(ephemeral('テンプレートを確認してください。'));
+    const fields = Object.fromEntries((i.data.components ?? []).flatMap(row => row.components ?? []).map(field => [field.custom_id, typeof field.value === 'string' ? field.value.trim() : '']));
+    if (!fields.name) return response(ephemeral('イベント名を入力してください。'));
+    const lines = [TEMPLATES[kind].opening, '', fields.name];
+    if (fields.date) lines.push(`日時：${fields.date}`);
+    if (fields.place) lines.push(`場所：${fields.place}`);
+    if (fields.details) lines.push('', fields.details);
+    if (fields.url) lines.push('', fields.url);
+    const content = lines.join('\n');
+    const { weightedLength, valid } = twitterText.parseTweet(content);
+    if (!valid || weightedLength > X_POST_LIMIT) return response(ephemeral(`作成した文章はXの投稿条件を満たしていません（${weightedLength} / ${X_POST_LIMIT}）。入力内容を短くして再作成してください。`));
+    return response(ephemeral(`作成した文章をコピーしてチャンネルに投稿し、/投稿申請 を実行してください。\n\n${content}`));
+  }
   if (i.type === 2 && i.data?.name === '投稿申請') {
     const opts = Object.fromEntries((i.data.options || []).map(o => [o.name, o.value]));
     if (opts.本文 === undefined) {

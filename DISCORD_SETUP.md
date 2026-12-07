@@ -18,7 +18,9 @@ WorkerのSecretsとして `DISCORD_PUBLIC_KEY`, `DISCORD_GUILD_ID`, `DISCORD_APP
 
 直近の投稿を取得するため、Workerに `DISCORD_BOT_TOKEN` をSecretとして登録し、`DISCORD_APPROVAL_CHANNEL_ID` に承認担当者用チャンネルのIDを設定します。Discord Developer PortalのBot設定でMessage Content Intentを有効にします。Botに投稿元チャンネルの「チャンネルを見る」「メッセージ履歴を読む」と、承認チャンネルの「チャンネルを見る」「メッセージを送信」「リンクを埋め込む」を許可します。Bot TokenをチャットやGitに貼らないでください。
 
-PowerShellで `powershell -ExecutionPolicy Bypass -File .\scripts\register-command.ps1` を実行し、Application ID、サーバーID、Bot Tokenを入力します。トークンの入力は画面に表示されません。このスクリプトは `/投稿申請` を個別に登録・更新し、他のコマンドを一括置換しません。
+PowerShellで `powershell -ExecutionPolicy Bypass -File .\scripts\register-command.ps1` を実行し、Application ID、サーバーID、Bot Tokenを入力します。トークンの入力は画面に表示されません。このスクリプトは `/投稿申請` と `/テンプレート` を個別に登録・更新し、他のコマンドを一括置換しません。
+
+`/テンプレート` はイベント告知、リマインダー、イベントレポートの文章を作成します。イベント名と必要な情報を入力すると、文章が本人にのみ表示されます。文章を確認してコピーし、必要な画像と一緒に投稿元チャンネルに投稿して `/投稿申請` を実行します。日時は文章に含まれ、予約時刻はBufferのキュー設定に従います。
 
 ## 現在の制限
 

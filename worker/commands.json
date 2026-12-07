@@ -6,5 +6,13 @@
     "options": [
       { "type": 3, "name": "投稿先", "description": "投稿するXアカウント", "required": true, "choices": [{ "name": "メイン", "value": "main" }, { "name": "サブ", "value": "sub" }] }
     ]
+  },
+  {
+    "name": "テンプレート",
+    "description": "イベント投稿の文章を作成します",
+    "type": 1,
+    "options": [
+      { "type": 3, "name": "種類", "description": "作成する投稿", "required": true, "choices": [{ "name": "イベント告知", "value": "announcement" }, { "name": "リマインダー", "value": "reminder" }, { "name": "イベントレポート", "value": "report" }] }
+    ]
   }
 ]

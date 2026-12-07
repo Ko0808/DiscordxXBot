@@ -42,15 +42,33 @@ async function uploadImage(url, env) {
 }
 const response = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json' } });
 const ephemeral = content => ({ type: 4, data: { content, flags: 64, allowed_mentions: { parse: [] } } });
-function hex(value) { if (!value || !/^(?:[\da-f]{2})+$/i.test(value)) throw Error('invalid hex'); return Uint8Array.from(value.match(/../g), v => parseInt(v, 16)); }
-async function verified(request, raw, publicKey) {
+function hex(value) {
+  return Uint8Array.from(value.match(/../g), byte => parseInt(byte, 16));
+}
+
+async function signatureError(request, raw, configuredKey) {
+  const timestamp = request.headers.get('X-Signature-Timestamp');
+  const signature = request.headers.get('X-Signature-Ed25519');
+  const publicKey = typeof configuredKey === 'string' ? configuredKey.trim() : '';
+  if (!timestamp || !signature) return 'missing_signature_headers';
+  if (!/^\d{1,12}$/.test(timestamp) || Math.abs(Date.now() - Number(timestamp) * 1000) > 300_000) {
+    return 'invalid_signature_timestamp';
+  }
+  if (!/^[\da-f]{128}$/i.test(signature)) return 'invalid_signature_format';
+  if (!publicKey) return 'missing_public_key';
+  if (!/^[\da-f]{64}$/i.test(publicKey)) return 'invalid_public_key_format';
+
+  const timestampBytes = new TextEncoder().encode(timestamp);
+  const signed = new Uint8Array(timestampBytes.length + raw.byteLength);
+  signed.set(timestampBytes);
+  signed.set(new Uint8Array(raw), timestampBytes.length);
   try {
-    const timestamp = request.headers.get('X-Signature-Timestamp');
-    const signature = request.headers.get('X-Signature-Ed25519');
-    if (!timestamp || Math.abs(Date.now() / 1000 - Number(timestamp)) > 300) return false;
     const key = await crypto.subtle.importKey('raw', hex(publicKey), 'Ed25519', false, ['verify']);
-    return crypto.subtle.verify('Ed25519', key, hex(signature), new TextEncoder().encode(timestamp + raw));
-  } catch { return false; }
+    const valid = await crypto.subtle.verify('Ed25519', key, hex(signature), signed);
+    return valid ? null : 'signature_mismatch';
+  } catch {
+    return 'signature_verification_error';
+  }
 }
 async function bufferPost(post, env, assets) {
   const channel = post.account === 'main' ? env.BUFFER_MAIN_CHANNEL_ID : env.BUFFER_SUB_CHANNEL_ID;
@@ -97,9 +115,13 @@ async function processApproval(interaction, post, env, imageUrl) {
 }
 export default { async fetch(request, env, ctx) {
   if (request.method !== 'POST' || new URL(request.url).pathname !== '/interactions') return new Response('Not found', { status: 404 });
-  const raw = await request.text();
-  if (!await verified(request, raw, env.DISCORD_PUBLIC_KEY)) return new Response('Invalid signature', { status: 401 });
-  let i; try { i = JSON.parse(raw); } catch { return response({ error: 'Invalid JSON' }, 400); }
+  const raw = await request.arrayBuffer();
+  const verificationError = await signatureError(request, raw, env.DISCORD_PUBLIC_KEY);
+  if (verificationError) {
+    console.warn('Discord signature rejected', verificationError);
+    return new Response('Invalid signature', { status: 401 });
+  }
+  let i; try { i = JSON.parse(new TextDecoder().decode(raw)); } catch { return response({ error: 'Invalid JSON' }, 400); }
   if (i.type === 1) return response({ type: 1 });
   if (!env.DISCORD_GUILD_ID || i.guild_id !== env.DISCORD_GUILD_ID) return response(ephemeral('このサーバーでは利用できません。'));
   if (i.type === 2 && i.data?.name === '投稿申請') {

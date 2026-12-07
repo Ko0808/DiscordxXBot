@@ -142,3 +142,52 @@ test('承認時はDiscordの画像を取得し、Bufferのアップロード結�
   assert.equal(queued, undefined);
   assert.match(reply, /予約していません。Bufferが画像を受け付けませんでした（HTTP 403）。.*assets:write/);
 });
+
+test('投稿先の設定が不足している場合、承認をやり直せる', async t => {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  let status = 'pending';
+  let reply;
+  let bufferCalls = 0;
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url === 'https://api.buffer.com') {
+      bufferCalls++;
+      return Response.json({ data: { createPost: { __typename: 'PostActionSuccess', post: { id: 'post-1' } } } });
+    }
+    reply = JSON.parse(options.body);
+    return new Response('{}');
+  });
+  const env = {
+    DISCORD_PUBLIC_KEY: publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('hex'),
+    DISCORD_GUILD_ID: '123', DISCORD_APPROVER_ROLE_ID: '7', BUFFER_API_KEY: 'key',
+    DB: {
+      prepare: sql => ({
+        bind: () => ({
+          first: async () => {
+            if (status !== 'pending') return null;
+            status = 'processing';
+            return { id: '10', account: 'sub', content: 'テスト' };
+          },
+          run: async () => {
+            if (sql.includes("status = 'pending'")) status = 'pending';
+            if (sql.includes("status = 'queued'")) status = 'queued';
+          }
+        })
+      })
+    }
+  };
+  const approval = {
+    type: 3, guild_id: '123', application_id: '456', token: 'test-token',
+    member: { roles: ['7'] }, data: { custom_id: 'approve:10' }, message: { embeds: [] }
+  };
+  assert.deepEqual(await runInteraction(signedInteraction(privateKey, approval), env), { type: 6 });
+  assert.equal(status, 'pending');
+  assert.equal(bufferCalls, 0);
+  assert.match(reply.content, /サブのBuffer設定が不足/);
+  assert.equal(reply.components, undefined);
+
+  env.BUFFER_SUB_CHANNEL_ID = 'sub-channel';
+  assert.deepEqual(await runInteraction(signedInteraction(privateKey, approval), env), { type: 6 });
+  assert.equal(status, 'queued');
+  assert.equal(bufferCalls, 1);
+  assert.match(reply.content, /キューに登録しました/);
+});

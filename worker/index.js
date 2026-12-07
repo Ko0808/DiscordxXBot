@@ -170,6 +170,13 @@ async function handleDecision(interaction, env, id, status, imageUrls) {
   await processApproval(interaction, changed, env, imageUrls);
 }
 async function processApproval(interaction, post, env, imageUrls) {
+  const channel = post.account === 'main' ? env.BUFFER_MAIN_CHANNEL_ID : env.BUFFER_SUB_CHANNEL_ID;
+  if (!env.BUFFER_API_KEY?.trim() || !channel?.trim()) {
+    await env.DB.prepare("UPDATE posts SET status = 'pending' WHERE id = ? AND status = 'processing'").bind(post.id).run();
+    const account = post.account === 'main' ? 'メイン' : 'サブ';
+    await editMessage(interaction, { content: `⚠️ ${account}のBuffer設定が不足しています。設定後、もう一度承認してください。\n\n${post.content}` });
+    return;
+  }
   const assets = [];
   if (imageUrls.length) {
     try {

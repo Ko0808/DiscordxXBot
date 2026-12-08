@@ -1,0 +1,290 @@
+import twitterText from 'twitter-text';
+import { AdminError, adminOrigin, beginLogin, completeLogin, redirectTo, signedInMember, signOut } from './admin-auth.js';
+import { bufferQuery, countdownDays, eventDateFromInput, localDate } from './scheduling.js';
+import { TEMPLATES } from './event-ui.js';
+import { calendar, compose, entrance, eventDetail, eventForm, h, page, postDetail, postsPage, templatesPage } from './admin-view.js';
+
+const numeric = value => typeof value === 'string' && /^\d{1,22}$/.test(value);
+const newId = () => ((BigInt(Date.now()) << 24n) | BigInt(crypto.getRandomValues(new Uint32Array(1))[0] & 0xffffff)).toString();
+const string = (form, name) => String(form.get(name) ?? '').trim();
+const POSTS = 'id, account, content, status, author_id, buffer_id, error';
+const NOTICES = {
+  saved: '保存しました。', sent: 'Discordの承認チャンネルに申請を送りました。',
+  already: 'この申請は送信済みです。', deleted: 'イベントを削除しました。', decision: '最新の状態を表示しています。'
+};
+const templateTable = db => db.prepare('CREATE TABLE IF NOT EXISTS web_templates (kind TEXT PRIMARY KEY, body TEXT NOT NULL)').run();
+
+function roleAllowed(user) {
+  return user.approver || user.manager ? 1 : 0;
+}
+
+async function readForm(request) {
+  const limit = 5_050_000;
+  if (Number(request.headers.get('content-length')) > limit) throw new AdminError(413, '添付画像は5 MBまでです。');
+  const reader = request.body?.getReader();
+  if (!reader) throw new AdminError(400, '入力内容を取得できませんでした。');
+  const chunks = [];
+  let size = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > limit) {
+        await reader.cancel();
+        throw new AdminError(413, '添付画像は5 MBまでです。');
+      }
+      chunks.push(value);
+    }
+  } finally { reader.releaseLock(); }
+  try {
+    return await new Response(new Blob(chunks), { headers: { 'content-type': request.headers.get('content-type') ?? '' } }).formData();
+  } catch {
+    throw new AdminError(400, '入力内容を取得できませんでした。');
+  }
+}
+
+async function templates(db) {
+  await templateTable(db);
+  const { results } = await db.prepare('SELECT kind, body FROM web_templates').all();
+  return Object.entries(TEMPLATES).map(([kind, template]) => ({
+    kind,
+    body: results.find(row => row.kind === kind)?.body ?? `${template.opening}\n\n{{イベント名}}\n開催日：{{開催日}}\n場所：{{場所}}`
+  }));
+}
+
+function fillTemplate(body, event) {
+  const values = { イベント名: event?.name ?? '', 開催日: event?.event_date ?? '', 場所: event?.location ?? '' };
+  return body.replace(/\{\{(イベント名|開催日|場所)\}\}/g, (_, key) => values[key])
+    .split('\n').filter(line => !/^(開催日|場所)[：:]\s*$/.test(line)).join('\n').trim();
+}
+
+async function findEvent(db, value) {
+  if (!numeric(value)) return null;
+  return db.prepare('SELECT id, name, event_date, location, created_by FROM events WHERE id = ?').bind(value).first();
+}
+
+async function eventOptions(db, services, selected) {
+  await services.eventsTable(db);
+  const { results } = await db.prepare(`SELECT id, name, event_date, location FROM events
+    ORDER BY CASE WHEN event_date >= ? THEN 0 ELSE 1 END, event_date ASC, id ASC LIMIT 80`).bind(localDate(Date.now())).all();
+  if (selected && !results.some(event => event.id === selected)) {
+    const event = await findEvent(db, selected);
+    if (event) results.unshift(event);
+  }
+  return results;
+}
+
+async function latestPosts(db, user, { account = '', status = '', limit = 12, offset = 0 } = {}) {
+  const condition = status === 'pending' ? "status = 'pending' AND error IS NULL"
+    : status === 'issue' ? "(status = 'unknown' OR (status = 'pending' AND error IS NOT NULL))"
+      : status ? 'status = ?' : '1 = 1';
+  const args = [roleAllowed(user), user.id];
+  if (account) args.push(account);
+  if (condition === 'status = ?') args.push(status);
+  const { results } = await db.prepare(`SELECT ${POSTS} FROM posts
+    WHERE (? = 1 OR author_id = ?) ${account ? 'AND account = ?' : ''} AND (${condition})
+    ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`).bind(...args, limit, offset).all();
+  return results;
+}
+
+async function withLiveStatus(env, post) {
+  if (post.status !== 'queued' || !post.buffer_id || !env.BUFFER_API_KEY?.trim()) return post;
+  try {
+    const result = await bufferQuery(env, 'query AdminPost($id: PostId!) { post(input: { id: $id }) { status dueAt sentAt } }', { id: post.buffer_id });
+    return { ...post, live: result.post };
+  } catch {
+    return post;
+  }
+}
+
+async function loadCalendar(env, services, user, month) {
+  await services.eventsTable(env.DB);
+  const [events, counts, recent] = await Promise.all([
+    env.DB.prepare('SELECT id, name, event_date, location FROM events WHERE substr(event_date, 1, 7) = ? ORDER BY event_date, name').bind(month).all(),
+    env.DB.prepare(`SELECT count(CASE WHEN status = 'pending' AND error IS NULL THEN 1 END) AS waiting,
+      count(CASE WHEN status = 'queued' THEN 1 END) AS queued,
+      count(CASE WHEN status = 'unknown' OR (status = 'pending' AND error IS NOT NULL) THEN 1 END) AS issue
+      FROM posts WHERE ? = 1 OR author_id = ?`).bind(roleAllowed(user), user.id).first(),
+    latestPosts(env.DB, user, { limit: 4 })
+  ]);
+  return { events: events.results, counts, recent };
+}
+
+async function showCompose(env, services, user, given, notice, code) {
+  const { kind = '', eventId = '', account = 'main', id = newId() } = given;
+  const events = await eventOptions(env.DB, services, eventId);
+  const initial = Object.hasOwn(TEMPLATES, kind)
+    ? fillTemplate((await templates(env.DB)).find(item => item.kind === kind).body, events.find(event => event.id === eventId))
+    : '';
+  return page({ title: '投稿を作る', user, tab: 'compose', notice, issue: Boolean(notice), status: code,
+    main: compose({ id, events, eventId, kind, account, content: given.content ?? initial }) });
+}
+
+async function submitCompose(env, services, user, form) {
+  const entry = { id: string(form, 'id'), kind: string(form, 'kind'), eventId: string(form, 'event'), account: string(form, 'account'), content: string(form, 'content') };
+  const fail = message => showCompose(env, services, user, entry, message, 400);
+  if (!numeric(entry.id) || !['main', 'sub'].includes(entry.account)) return fail('投稿先を確認してください。');
+  if (entry.kind && !Object.hasOwn(TEMPLATES, entry.kind)) return fail('テンプレートを選び直してください。');
+  if (entry.eventId && !await findEvent(env.DB, entry.eventId)) return fail('対象イベントを選び直してください。');
+  const file = form.get('image');
+  const hasImage = file && typeof file !== 'string' && file.size > 0;
+  const { valid, weightedLength } = twitterText.parseTweet(entry.content);
+  if (entry.content.length > 1500 || (entry.content && !valid)) return fail(`本文を確認してください。Xの文字数は ${weightedLength} / 280 です。`);
+  if (!entry.content && !hasImage) return fail('本文か画像を入力してください。');
+  if (!env.DISCORD_BOT_TOKEN?.trim() || !env.DISCORD_APPROVAL_CHANNEL_ID?.trim()) return fail('Discordの承認チャンネルを設定してください。');
+  let imageFile;
+  if (hasImage) {
+    if (file.size > 5_000_000) return fail('画像は5 MBまでです。');
+    if (!env.BUFFER_ORGANIZATION_ID?.trim()) return fail('画像投稿のBuffer設定を確認してください。');
+    try { imageFile = services.imageFileFromBytes(new Uint8Array(await file.arrayBuffer())); }
+    catch { return fail('画像はJPEGまたはPNGで添付してください。'); }
+  }
+  let result;
+  try {
+    result = await services.sendForApproval(env, {
+      id: entry.id, author: user.id, account: entry.account, content: entry.content, imageFile, preview: true, v2: true,
+      eventId: entry.eventId || undefined, kind: entry.kind || null
+    });
+  } catch (error) {
+    console.error('Web submission result unavailable', error.name);
+    throw new AdminError(502, '申請結果を確認できませんでした。投稿状況とDiscordの承認チャンネルを確認してください。');
+  }
+  if (result.error) return fail(result.error);
+  return redirectTo(`/admin/posts/${entry.id}?notice=${result.duplicate ? 'already' : 'sent'}`);
+}
+
+async function adminPage(request, url, env, services, user) {
+  const path = url.pathname.replace(/\/$/, '');
+  const postRequest = request.method === 'POST';
+  const render = (title, tab, main, options = {}) => page({ title, user, tab, main, notice: NOTICES[url.searchParams.get('notice')], ...options });
+
+  if (path === '/admin' && !postRequest) {
+    const today = localDate(Date.now());
+    const requested = url.searchParams.get('month');
+    const month = /^20\d\d-(0[1-9]|1[0-2])$/.test(requested ?? '') ? requested : today.slice(0, 7);
+    const data = await loadCalendar(env, services, user, month);
+    return render('イベント計画', 'events', calendar({ ...data, month, today, canManage: user.manager }));
+  }
+
+  const eventRoute = /^\/admin\/events\/(new|\d{1,22})$/.exec(path);
+  if (eventRoute) {
+    await services.eventsTable(env.DB);
+    const create = eventRoute[1] === 'new';
+    const event = create ? null : await findEvent(env.DB, eventRoute[1]);
+    if (!create && !event) throw new AdminError(404, 'イベントが見つかりません。');
+    const canEdit = user.manager || event?.created_by === user.id;
+    if (postRequest || create || url.searchParams.has('edit')) {
+      if (!canEdit) throw new AdminError(403, 'イベントの管理には担当ロールが必要です。');
+      if (!postRequest) return render(create ? 'イベントを登録' : 'イベントを編集', 'events', eventForm(event));
+      const form = await readForm(request);
+      if (event && string(form, 'action') === 'delete') {
+        await env.DB.prepare('DELETE FROM events WHERE id = ?').bind(event.id).run();
+        return redirectTo('/admin?notice=deleted');
+      }
+      const values = { id: event?.id, name: string(form, 'name'), event_date: eventDateFromInput(string(form, 'date')), location: string(form, 'location') };
+      if (!values.name || values.name.length > 100 || !values.event_date || values.location.length > 100) {
+        return render('イベントを保存', 'events', eventForm(values), { notice: 'イベント名、開催日、場所を確認してください。', issue: true, status: 400 });
+      }
+      const id = event?.id ?? newId();
+      if (event) {
+        await env.DB.prepare('UPDATE events SET name = ?, event_date = ?, location = ? WHERE id = ?').bind(values.name, values.event_date, values.location, id).run();
+      } else {
+        await env.DB.prepare('INSERT INTO events (id, name, event_date, location, created_by) VALUES (?, ?, ?, ?, ?)').bind(id, values.name, values.event_date, values.location, user.id).run();
+      }
+      return redirectTo(`/admin/events/${id}?notice=saved`);
+    }
+    await services.eventLinksTable(env.DB);
+    const posts = await env.DB.prepare(`SELECT p.id, p.content, p.status, p.error, l.template_kind FROM posts p JOIN post_event_links l ON l.post_id = p.id
+      WHERE l.event_id = ? AND (? = 1 OR p.author_id = ?) ORDER BY p.created_at DESC, p.id DESC LIMIT 24`).bind(event.id, roleAllowed(user), user.id).all();
+    return render(event.name, 'events', eventDetail(event, posts.results, canEdit));
+  }
+  if (path === '/admin/templates') {
+    if (postRequest) {
+      if (!user.manager) throw new AdminError(403, 'テンプレートの編集には担当ロールが必要です。');
+      const form = await readForm(request);
+      const kind = string(form, 'kind');
+      const body = string(form, 'body');
+      if (!Object.hasOwn(TEMPLATES, kind) || !body || body.length > 1500) throw new AdminError(400, 'テンプレート本文を確認してください。');
+      await templateTable(env.DB);
+      await env.DB.prepare('INSERT INTO web_templates (kind, body) VALUES (?, ?) ON CONFLICT(kind) DO UPDATE SET body = excluded.body').bind(kind, body).run();
+      return redirectTo('/admin/templates?notice=saved');
+    }
+    return render('テンプレート', 'templates', templatesPage(await templates(env.DB), user.manager));
+  }
+  if (path === '/admin/compose') {
+    if (postRequest) return submitCompose(env, services, user, await readForm(request));
+    const kind = url.searchParams.get('kind');
+    const eventId = url.searchParams.get('event');
+    return showCompose(env, services, user, { kind: Object.hasOwn(TEMPLATES, kind) ? kind : '', eventId: numeric(eventId) ? eventId : '' });
+  }
+  if (path === '/admin/length' && postRequest) {
+    if (Number(request.headers.get('content-length')) > 10_000) throw new AdminError(413, '本文が長すぎます。');
+    const { weightedLength, valid } = twitterText.parseTweet(string(await readForm(request), 'content').slice(0, 1500));
+    return Response.json({ weightedLength, valid }, { headers: { 'cache-control': 'no-store' } });
+  }
+  if (path === '/admin/posts' && !postRequest) {
+    const account = ['main', 'sub'].includes(url.searchParams.get('account')) ? url.searchParams.get('account') : '';
+    const status = ['pending', 'queued', 'issue', 'rejected'].includes(url.searchParams.get('status')) ? url.searchParams.get('status') : '';
+    const number = Number(url.searchParams.get('offset'));
+    const offset = Number.isSafeInteger(number) ? Math.max(0, number) : 0;
+    const posts = await latestPosts(env.DB, user, { account, status, offset });
+    return render('投稿状況', 'posts', postsPage(await Promise.all(posts.map(post => withLiveStatus(env, post))), account, status, offset));
+  }
+  const postRoute = /^\/admin\/posts\/(\d{1,22})$/.exec(path);
+  if (postRoute) {
+    const id = postRoute[1];
+    const post = await env.DB.prepare(`SELECT ${POSTS} FROM posts WHERE id = ? AND (? = 1 OR author_id = ?)`).bind(id, roleAllowed(user), user.id).first();
+    if (!post) throw new AdminError(404, '投稿が見つかりません。');
+    if (postRequest) {
+      if (!user.approver) throw new AdminError(403, '承認担当ロールが必要です。');
+      if (post.status !== 'pending') return redirectTo(`${path}?notice=decision`);
+      const form = await readForm(request);
+      const decision = string(form, 'decision');
+      const reason = string(form, 'reason');
+      if (!['approve', 'reject'].includes(decision)) throw new AdminError(400, '承認または差し戻しを選んでください。');
+      if (decision === 'reject' && (!reason || reason.length > 300)) throw new AdminError(400, '差し戻しの理由を300文字以内で入力してください。');
+      const eventId = string(form, 'event');
+      if (eventId && post.account === 'main' && !await findEvent(env.DB, eventId)) throw new AdminError(400, '関連イベントを選び直してください。');
+      await services.webDecision(env, { id, status: decision === 'approve' ? 'processing' : 'rejected', reason, eventId });
+      return redirectTo(`${path}?notice=decision`);
+    }
+    await services.eventLinksTable(env.DB);
+    const link = await env.DB.prepare('SELECT event_id FROM post_event_links WHERE post_id = ?').bind(id).first();
+    const eventId = link?.event_id ?? '';
+    const showEvents = post.account === 'main' && (eventId || countdownDays(post.content));
+    const [live, review, events] = await Promise.all([
+      withLiveStatus(env, post), services.webReview(env, id).catch(() => null),
+      showEvents && post.status === 'pending' && user.approver ? eventOptions(env.DB, services, eventId) : []
+    ]);
+    const discordUrl = review ? `https://discord.com/channels/${env.DISCORD_GUILD_ID}/${review.channelId}/${review.message.id}` : null;
+    return render('投稿申請', 'posts', postDetail({ post: live, review, user, events, eventId, discordUrl }));
+  }
+  throw new AdminError(404, 'ページが見つかりません。');
+}
+
+export async function handleAdmin(request, env, services) {
+  const url = new URL(request.url);
+  let user;
+  try {
+    const origin = adminOrigin(env);
+    if (!origin || !numeric(env.DISCORD_APPLICATION_ID?.trim()) || !env.DISCORD_CLIENT_SECRET?.trim()) {
+      return page({ title: '広報管理', status: 503, main: entrance('広報管理を準備中', 'Discordログインの設定が必要です。', false) });
+    }
+    if (url.origin !== origin) return redirectTo(origin + '/admin');
+    if (!['GET', 'POST'].includes(request.method)) throw new AdminError(405, 'この操作には対応していません。');
+    if (request.method === 'POST' && request.headers.get('origin') !== origin) throw new AdminError(403, '画面を開き直して、もう一度操作してください。');
+    if (request.method === 'GET' && url.pathname === '/admin/login') return await beginLogin(env);
+    if (request.method === 'GET' && url.pathname === '/admin/callback') return await completeLogin(request, env);
+    if (request.method === 'POST' && url.pathname === '/admin/logout') return signOut();
+    user = await signedInMember(request, env);
+    if (!user) return page({ title: '広報管理', status: 401, main: entrance('広報管理', 'Discordでログインして、イベントと投稿計画を開きます。') });
+    return await adminPage(request, url, env, services, user);
+  } catch (error) {
+    if (!(error instanceof AdminError)) console.error('Web admin failed', error.name);
+    const message = error instanceof AdminError ? error.message : '処理を確認できませんでした。少し待ってから投稿状況を確認してください。';
+    const main = user ? `<section class="surface inset"><h1>操作を完了できませんでした</h1><p>${h(message)}</p>
+      <a class="button" href="/admin">広報管理へ戻る</a></section>` : entrance('広報管理', message);
+    return page({ title: '広報管理', user, status: error instanceof AdminError ? error.status : 500, main });
+  }
+}

@@ -35,13 +35,20 @@ export function reviewCard({ id, author, account, content, image, schedule, need
   });
 }
 
-export function panelLauncher() {
+export const adminLink = (origin, path = '/admin') => ({ type: 2, style: 5, label: 'Webで広報管理を開く', url: origin + path });
+
+export function panelLauncher(origin) {
   return card('広報パネル', 'イベント、テンプレート、投稿状況を開きます。', {
-    controls: [row(button('panel:open', '広報パネルを開く', 1))]
+    controls: [row(origin ? adminLink(origin) : button('panel:open', '広報パネルを開く', 1))]
   });
 }
 
-export function panelHome() {
+export function panelHome(origin) {
+  if (origin) return {
+    content: '**広報パネル**',
+    embeds: [],
+    components: [row(button('panel:posts', '投稿状況'), adminLink(origin))]
+  };
   return {
     content: '**広報パネル**',
     embeds: [],

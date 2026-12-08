@@ -3,8 +3,10 @@ import {
   TEMPLATES, button, row, eventForm, eventFields, eventFromMessage, modalFields,
   templateButtons, templateForm, templateText, templateEditForm, templatePreview
 } from './event-ui.js';
-import { COMPONENTS_V2, card, discordAccount, panelHome, panelLauncher, reviewCard } from './discord-ui.js';
+import { COMPONENTS_V2, adminLink, card, discordAccount, panelHome, panelLauncher, reviewCard } from './discord-ui.js';
 import { bufferQuery, countdownDate, countdownDays, displayTime, eventDateFromInput, publicationPlan } from './scheduling.js';
+import { handleAdmin } from './admin.js';
+import { AdminError, adminOrigin } from './admin-auth.js';
 
 const X_POST_LIMIT = 280;
 const MAX_IMAGE_BYTES = 5_000_000;
@@ -90,6 +92,10 @@ async function downloadImage(url, signal) {
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
+  return imageFileFromBytes(bytes);
+}
+
+function imageFileFromBytes(bytes) {
   const pngHeader = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
   if (pngHeader.every((byte, index) => bytes[index] === byte)) return { bytes, extension: 'png' };
   if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return { bytes, extension: 'jpg' };
@@ -218,7 +224,7 @@ async function installPanel(interaction, env) {
   const result = await fetch(`https://discord.com/api/v10/channels/${interaction.channel_id}/messages`, {
     method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(5000),
     headers: { authorization: `Bot ${env.DISCORD_BOT_TOKEN.trim()}`, 'content-type': 'application/json' },
-    body: JSON.stringify({ ...panelLauncher(), nonce: interaction.id, enforce_nonce: true })
+    body: JSON.stringify({ ...panelLauncher(adminOrigin(env)), nonce: interaction.id, enforce_nonce: true })
   });
   if (!result.ok) {
     await editMessage(interaction, { content: `パネルを設置できませんでした（HTTP ${result.status}）。Botにメッセージ送信を許可してください。` });
@@ -491,7 +497,7 @@ async function sendForApproval(env, { id, author, account, content, imageUrl, im
   if (eventId) {
     await eventLinksTable(env.DB);
     const [result] = await env.DB.batch([
-      post, env.DB.prepare('INSERT INTO post_event_links (post_id, event_id, template_kind) VALUES (?, ?, ?) ON CONFLICT(post_id) DO NOTHING').bind(id, eventId, kind)
+      post, env.DB.prepare('INSERT INTO post_event_links (post_id, event_id, template_kind) SELECT ?, ?, ? WHERE changes() = 1').bind(id, eventId, kind)
     ]);
     saved = result.results?.[0];
   } else {
@@ -531,7 +537,15 @@ async function sendForApproval(env, { id, author, account, content, imageUrl, im
   const approval = await fetch(`https://discord.com/api/v10/channels/${env.DISCORD_APPROVAL_CHANNEL_ID.trim()}/messages`, {
     method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(10000), headers, body
   });
-  if (approval.ok) return {};
+  if (approval.ok) {
+    const message = await approval.json();
+    if (/^\d+$/.test(message?.id ?? '')) {
+      await approvalCardsTable(env.DB);
+      await env.DB.prepare('INSERT INTO post_discord_cards (post_id, channel_id, message_id) VALUES (?, ?, ?) ON CONFLICT(post_id) DO NOTHING')
+        .bind(id, env.DISCORD_APPROVAL_CHANNEL_ID.trim(), message.id).run();
+    }
+    return {};
+  }
   // A server error can arrive after Discord accepted the request.
   if (approval.status >= 500) throw new Error(`Discord approval HTTP ${approval.status}`);
   if (preview) {
@@ -578,7 +592,7 @@ function handleTemplatePreview(interaction, env, ctx) {
   const image = interaction.message.embeds.find(embed => embed.title === '添付画像')?.image;
   const urls = [...new Set([discordImageUrl(image?.url), discordImageUrl(image?.proxy_url)].filter(Boolean))];
   if (operation === 'edit') return showModal(templateEditForm(content, Boolean(image), context));
-  if (operation === 'cancel') return updateMessage(panelHome());
+  if (operation === 'cancel') return updateMessage(panelHome(adminOrigin(env)));
   if (operation === 'remove-image') return updateMessage(templatePreview(content, twitterText.parseTweet(content), undefined, '', context));
   if (operation === 'edit-submit') {
     const fields = modalFields(interaction.data.components);
@@ -595,14 +609,15 @@ function handleTemplatePreview(interaction, env, ctx) {
   ctx.waitUntil(sendTemplate(interaction, env, content, urls, { id, kind, eventId }).catch(error => console.error('Template response failed', interaction.id, error.message)));
   return response({ type: 6 });
 }
-async function handleDecision(interaction, env, id, status, imageUrls, reason) {
+async function handleDecision(interaction, env, id, status, imageUrls, reason, edit = payload => editMessage(interaction, payload)) {
   const changed = await env.DB.prepare("UPDATE posts SET status = ? WHERE id = ? AND status = 'pending' RETURNING id, account, content").bind(status, id).first();
   if (!changed) return;
   if (status === 'rejected') {
-    await editDecisionMessage(interaction, '差し戻しました', [reason && `理由：${reason}`, changed.content].filter(Boolean).join('\n\n'));
+    if (reason) await env.DB.prepare('UPDATE posts SET error = ? WHERE id = ?').bind(`review:${reason}`, id).run();
+    await editDecisionMessage(interaction, '差し戻しました', [reason && `理由：${reason}`, changed.content].filter(Boolean).join('\n\n'), [], edit);
     return;
   }
-  await processApproval(interaction, changed, env, imageUrls);
+  await processApproval(interaction, changed, env, imageUrls, edit);
 }
 function approvalAttachmentUrls(message) {
   const preview = message?.embeds?.find(embed => embed.title === IMAGE_LABEL && embed.type === 'rich')?.image;
@@ -643,11 +658,11 @@ async function handleEventChoice(interaction, env, id, operation) {
     })
   });
 }
-function editDecisionMessage(interaction, heading, content, controls = []) {
-  if (interaction.message?.flags & COMPONENTS_V2) return editMessage(interaction, card(heading, content, { controls }));
-  return editMessage(interaction, { content: `${heading}\n\n${content}`, components: controls });
+function editDecisionMessage(interaction, heading, content, controls = [], edit = payload => editMessage(interaction, payload)) {
+  if (interaction.message?.flags & COMPONENTS_V2) return edit(card(heading, content, { controls }));
+  return edit({ content: `${heading}\n\n${content}`, components: controls });
 }
-async function processApproval(interaction, post, env, imageUrls) {
+async function processApproval(interaction, post, env, imageUrls, edit) {
   const channel = post.account === 'main' ? env.BUFFER_MAIN_CHANNEL_ID : env.BUFFER_SUB_CHANNEL_ID;
   if (!env.BUFFER_API_KEY?.trim() || !channel?.trim()) {
     await env.DB.prepare("UPDATE posts SET status = 'pending' WHERE id = ? AND status = 'processing'").bind(post.id).run();
@@ -655,12 +670,12 @@ async function processApproval(interaction, post, env, imageUrls) {
     const detail = `${account}のBuffer設定が不足しています。設定後、もう一度承認してください。`;
     if (interaction.message?.flags & COMPONENTS_V2) {
       const review = interaction.message.components?.[0];
-      await editMessage(interaction, {
+      await edit({
         flags: COMPONENTS_V2,
         components: [{ ...review, components: [{ type: 10, content: detail }, ...review.components] }]
       });
     } else {
-      await editMessage(interaction, { content: `⚠️ ${detail}\n\n${post.content}` });
+      await edit({ content: `⚠️ ${detail}\n\n${post.content}` });
     }
     return;
   }
@@ -672,7 +687,7 @@ async function processApproval(interaction, post, env, imageUrls) {
   } catch (error) {
     await env.DB.prepare("UPDATE posts SET status = 'pending' WHERE id = ? AND status = 'processing'").bind(post.id).run();
     console.error('Schedule preparation failed', post.id, error.name);
-    await editMessage(interaction, interaction.message?.flags & COMPONENTS_V2
+    await edit(interaction.message?.flags & COMPONENTS_V2
       ? { flags: COMPONENTS_V2, components: [{ type: 10, content: '予約日時の計算に失敗しました。もう一度承認してください。' }, ...interaction.message.components] }
       : { content: `予約日時の計算に失敗しました。もう一度承認してください。\n\n${post.content}` });
     return;
@@ -683,7 +698,7 @@ async function processApproval(interaction, post, env, imageUrls) {
       button(`schedule:pick:${post.id}`, 'イベントを選ぶ', 1),
       button(`reject:${post.id}`, '差し戻す', 4)
     )] : [row(button(`reject:${post.id}`, '差し戻す', 4))];
-    await editDecisionMessage(interaction, `公開日時の確認が必要です。\n${plan.issue}`, post.content, controls);
+    await editDecisionMessage(interaction, `公開日時の確認が必要です。\n${plan.issue}`, post.content, controls, edit);
     return;
   }
   const assets = [];
@@ -697,7 +712,7 @@ async function processApproval(interaction, post, env, imageUrls) {
       const detail = error instanceof ImageTransferError ? error.message : '画像の処理中にエラーが発生しました。';
       console.warn('Image transfer failed', post.id, code);
       await env.DB.prepare("UPDATE posts SET status = 'rejected', error = ? WHERE id = ?").bind(code, post.id).run();
-      await editDecisionMessage(interaction, `⚠️ 予約していません。${detail}`, post.content);
+      await editDecisionMessage(interaction, `⚠️ 予約していません。${detail}`, post.content, [], edit);
       return;
     }
   }
@@ -712,7 +727,7 @@ async function processApproval(interaction, post, env, imageUrls) {
       await editDecisionMessage(interaction, '公開日時の確認が必要です。', `${issue}\n\n${post.content}`, [row(
         ...(countdown.days ? [] : [button(`approve:${post.id}${imageUrls.length ? ':image' : ''}`, '予約枠を選び直す', 1)]),
         button(`reject:${post.id}`, '差し戻す', 4)
-      )]);
+      )], edit);
       return;
     }
   }
@@ -721,15 +736,69 @@ async function processApproval(interaction, post, env, imageUrls) {
     await env.DB.prepare("UPDATE posts SET status = 'queued', buffer_id = ?, error = NULL WHERE id = ?").bind(scheduled.id, post.id).run();
   } catch (error) {
     await env.DB.prepare("UPDATE posts SET status = 'unknown', error = ? WHERE id = ?").bind(String(error.message).slice(0, 500), post.id).run();
-    await editDecisionMessage(interaction, '⚠️ Bufferへの登録結果を確認できません。Buffer側を確認してください。', post.content);
+    await editDecisionMessage(interaction, '⚠️ Bufferへの登録結果を確認できません。Buffer側を確認してください。', post.content, [], edit);
     return;
   }
   const dueAt = scheduled.dueAt ?? plan.dueAt;
   const detail = dueAt && Number.isFinite(Date.parse(dueAt)) ? `${displayTime(dueAt)} JST（${plan.reason}）\n\n${post.content}` : post.content;
-  await editDecisionMessage(interaction, `✅ Bufferのキューに登録しました（${discordAccount(post.account)}）。`, detail);
+  await editDecisionMessage(interaction, `✅ Bufferのキューに登録しました（${discordAccount(post.account)}）。`, detail, [], edit);
 }
+const approvalCardsTable = db => db.prepare(`CREATE TABLE IF NOT EXISTS post_discord_cards (
+  post_id TEXT PRIMARY KEY REFERENCES posts(id) ON DELETE CASCADE, channel_id TEXT NOT NULL, message_id TEXT NOT NULL
+)`).run();
+
+async function webReview(env, id) {
+  if (!env.DISCORD_BOT_TOKEN?.trim() || !env.DISCORD_APPROVAL_CHANNEL_ID?.trim()) return null;
+  await approvalCardsTable(env.DB);
+  const reference = await env.DB.prepare('SELECT channel_id, message_id FROM post_discord_cards WHERE post_id = ?').bind(id).first();
+  const headers = { authorization: `Bot ${env.DISCORD_BOT_TOKEN.trim()}` };
+  const options = { headers, redirect: 'manual', signal: AbortSignal.timeout(5000) };
+  const channelId = reference?.channel_id ?? env.DISCORD_APPROVAL_CHANNEL_ID.trim();
+  const base = `https://discord.com/api/v10/channels/${channelId}/messages`;
+  const hasControl = components => (components ?? []).some(item => item.custom_id?.split(':')[1] === id ||
+    item.custom_id === `schedule:pick:${id}` || item.custom_id === `schedule:event:${id}` || hasControl(item.components));
+  const messages = await fetch(reference ? `${base}/${reference.message_id}` : `${base}?limit=100`, options);
+  if (messages.status === 404) return null;
+  if (!messages.ok) throw new AdminError(503, 'Discordの承認カードを取得できませんでした。');
+  const payload = await messages.json();
+  const message = reference ? payload : payload.find(item => item.author?.id === env.DISCORD_APPLICATION_ID?.trim() && hasControl(item.components));
+  if (!message) return null;
+  return {
+    message, channelId, imageUrls: approvalAttachmentUrls(message),
+    edit: async data => {
+      const result = await fetch(`${base}/${message.id}`, {
+        method: 'PATCH', redirect: 'manual', signal: AbortSignal.timeout(4000),
+        headers: { ...headers, 'content-type': 'application/json' },
+        body: JSON.stringify({ ...data, allowed_mentions: { parse: [] } })
+      });
+      if (!result.ok) throw new AdminError(502, '処理結果は投稿状況に反映されました。Discordの承認カードを更新できませんでした。');
+    }
+  };
+}
+
+async function webDecision(env, { id, status, reason, eventId }) {
+  const review = await webReview(env, id);
+  if (!review) throw new AdminError(409, '承認カードが見つかりません。投稿状況と承認チャンネルを確認してください。');
+  if (eventId && status === 'processing') {
+    await eventLinksTable(env.DB);
+    await env.DB.prepare(`INSERT INTO post_event_links (post_id, event_id)
+      SELECT id, ? FROM posts WHERE id = ? AND status = 'pending' AND account = 'main'
+      ON CONFLICT(post_id) DO UPDATE SET event_id = excluded.event_id`).bind(eventId, id).run();
+  }
+  const hasImage = review.message.attachments?.length || review.message.embeds?.some(embed => embed.title === IMAGE_LABEL) ||
+    review.message.components?.some(item => item.components?.some(child => child.type === 12));
+  if (status === 'processing' && hasImage && (!review.imageUrls.length || !env.BUFFER_ORGANIZATION_ID?.trim())) {
+    throw new AdminError(409, '添付画像を取得できません。画像とBufferの設定を確認してください。');
+  }
+  await handleDecision(review, env, id, status, review.imageUrls, reason, review.edit);
+}
+
 export default { async fetch(request, env, ctx) {
-  if (request.method !== 'POST' || new URL(request.url).pathname !== '/interactions') return new Response('Not found', { status: 404 });
+  const path = new URL(request.url).pathname;
+  if (path === '/admin' || path.startsWith('/admin/')) {
+    return handleAdmin(request, env, { sendForApproval, webReview, webDecision, eventsTable, eventLinksTable, imageFileFromBytes });
+  }
+  if (request.method !== 'POST' || path !== '/interactions') return new Response('Not found', { status: 404 });
   const raw = await request.arrayBuffer();
   const verificationError = await signatureError(request, raw, env.DISCORD_PUBLIC_KEY);
   if (verificationError) {
@@ -740,9 +809,17 @@ export default { async fetch(request, env, ctx) {
   if (i.type === 1) return response({ type: 1 });
   if (!env.DISCORD_GUILD_ID || i.guild_id !== env.DISCORD_GUILD_ID) return response(ephemeral('このサーバーでは利用できません。'));
   const action = i.data?.custom_id ?? '';
+  const webOrigin = adminOrigin(env);
+  if (webOrigin && i.type === 2 && ['イベント登録', 'イベント一覧', 'イベント削除', 'テンプレート'].includes(i.data?.name)) {
+    const route = ({
+      イベント登録: '/admin/events/new', イベント一覧: '/admin',
+      イベント削除: '/admin', テンプレート: '/admin/compose'
+    })[i.data.name];
+    return privateMessage({ content: 'イベントとテンプレートは広報管理から操作できます。', components: [row(adminLink(webOrigin, route))] });
+  }
   if (i.type === 2 && i.data?.name === '広報パネル') {
     const install = i.data.options?.some(option => option.name === '設置' && option.value === true);
-    if (!install) return privateMessage(panelHome());
+    if (!install) return privateMessage(panelHome(adminOrigin(env)));
     if (!(BigInt(i.member?.permissions ?? '0') & 40n)) return response(ephemeral('パネルの設置にはサーバー管理権限が必要です。'));
     if (!env.DISCORD_BOT_TOKEN?.trim()) return response(ephemeral('Bot Tokenが設定されていません。'));
     ctx.waitUntil(installPanel(i, env).catch(async error => {
@@ -751,8 +828,8 @@ export default { async fetch(request, env, ctx) {
     }));
     return response({ type: 5, data: { flags: 64 } });
   }
-  if (i.type === 3 && action === 'panel:open') return privateMessage(panelHome());
-  if (i.type === 3 && action === 'panel:home') return updateMessage(panelHome());
+  if (i.type === 3 && action === 'panel:open') return privateMessage(panelHome(adminOrigin(env)));
+  if (i.type === 3 && action === 'panel:home') return updateMessage(panelHome(adminOrigin(env)));
   if (i.type === 3 && action === 'panel:templates') return updateMessage({
     content: '**テンプレート**\n作成する投稿を選んでください。',
     embeds: [], components: [templateButtons('template:new'), row(button('panel:events', '登録済みイベントから作る')), panelBack()]

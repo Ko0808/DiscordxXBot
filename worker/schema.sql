@@ -30,3 +30,14 @@ CREATE TABLE IF NOT EXISTS post_booking_slots (
   due_at TEXT NOT NULL,
   UNIQUE (account, due_at)
 );
+
+CREATE TABLE IF NOT EXISTS post_discord_cards (
+  post_id TEXT PRIMARY KEY REFERENCES posts(id) ON DELETE CASCADE,
+  channel_id TEXT NOT NULL,
+  message_id TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS web_templates (
+  kind TEXT PRIMARY KEY,
+  body TEXT NOT NULL
+);

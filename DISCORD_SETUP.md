@@ -30,11 +30,22 @@ PowerShellで `powershell -ExecutionPolicy Bypass -File .\scripts\register-comma
 
 ## 広報パネル
 
-管理者がパネルを置きたいチャンネルで `/広報パネル 設置:true` を一度実行します。Botが送った「広報パネルを開く」付きメッセージをピン留めすると、メンバーはボタンから本人だけに見えるパネルを開けます。「投稿状況」は自分の申請を表示し、承認担当者にはチームの直近8件を表示します。
+管理者がパネルを置きたいチャンネルで `/広報パネル 設置:true` を実行し、Botが送った案内をピン留めします。Webの設定後に設置すると、案内から「Webで広報管理を開く」を押せます。以前の案内にある「広報パネルを開く」からもWebへ移動できます。「投稿状況」はDiscord内でも確認できます。
 
-パネルの「イベント」からイベント名、開催日、任意の場所をフォームに入力します。開催日は `12/20` や `12月20日` でも入力でき、年を省略したときは次に来るその日付を日本時間で表示します。「この日で登録」で保存します。イベント詳細では投稿計画を確認し、イベント情報が入力済みのテンプレートを開けます。登録者と承認担当者はイベント詳細から削除できます。
+## Web広報管理
 
-パネルの「テンプレート」からイベント告知、リマインダー、イベントレポートを単独で作成することもできます。本人にだけ表示されるプレビューでXの文字数を確認し、「本文・画像を編集」で文章の修正や画像の追加ができます。「承認に送る」を押すとメインアカウントの申請が承認用チャンネルに届きます。
+Cloudflareの本番Workerを使います。たとえばWorkerが `https://discordxxbot.kouperc2004.workers.dev` なら、入口は `https://discordxxbot.kouperc2004.workers.dev/admin` です。
+
+1. Discord Developer Portalで現在のBotと同じアプリを開き、**OAuth2 → Redirects** に `https://discordxxbot.kouperc2004.workers.dev/admin/callback` を登録します。別のドメインを使う場合はWorkerの実際のURLに合わせます。
+2. CloudflareのWorkerに `ADMIN_ORIGIN` と `DISCORD_APPLICATION_ID` を **Text** として設定します。前者はWorkerのHTTPS URLのホストまで、後者はDiscord Developer PortalのApplication IDです。
+3. 同じWorkerにOAuth2のClient Secretを `DISCORD_CLIENT_SECRET` として **Secret** で設定し、デプロイします。
+4. `/広報パネル 設置:true` で案内を再設置し、Webのログインを確認します。
+
+Discordサーバーに所属している人はWebでログインして投稿を申請できます。`DISCORD_APPROVER_ROLE_ID` を持つ人は、DiscordとWebのどちらでも同じ申請を承認・差し戻しできます。Webのイベント登録とテンプレート編集も、初期設定では同じロールで行えます。管理だけ別のロールに割り当てる場合は、そのIDを `DISCORD_WEB_MANAGER_ROLE_ID` に設定します。各操作でDiscordの現在のロールを確認します。
+
+Web管理画面の「イベント計画」は月別カレンダーから開催日を選べます。イベント詳細で、告知・リマインダー・レポートの原稿状況を確認できます。開催日を変更したときは、すでにBufferに登録された関連投稿の予定も確認します。
+
+「投稿を作る」からテンプレートや自由投稿を選び、本文・画像をプレビューして承認に送ります。Webから送った投稿もDiscordの承認チャンネルに届きます。過去の申請でWebから承認カードが見つからない場合は、Discordに残っている元のカードを確認してください。
 
 ## 自動予約
 

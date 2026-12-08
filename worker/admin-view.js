@@ -1,0 +1,192 @@
+import { TEMPLATES } from './event-ui.js';
+import { displayTime } from './scheduling.js';
+
+export const h = value => String(value ?? '').replace(/[&<>"']/g, char => ({
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+})[char]);
+
+const label = account => account === 'sub' ? 'サブ' : 'メイン';
+const statuses = {
+  pending: ['承認待ち', 'waiting'], processing: ['予約処理中', 'waiting'],
+  queued: ['Buffer登録済み', 'good'], scheduled: ['予約済み', 'good'], sending: ['公開処理中', 'waiting'],
+  sent: ['公開済み', 'good'], rejected: ['差し戻し・終了', 'neutral'], unknown: ['要対応', 'issue'],
+  error: ['公開に失敗', 'issue'], draft: ['Bufferで下書き', 'neutral'], needs_approval: ['Bufferで承認待ち', 'waiting']
+};
+
+function statusFor(post) {
+  if (post.status === 'pending' && post.error) return statuses.unknown;
+  return statuses[post.live?.status ?? post.status] ?? statuses.unknown;
+}
+
+const badge = post => {
+  const [name, tone] = statusFor(post);
+  return `<span class="status ${tone}">${name}</span>`;
+};
+
+function time(value) {
+  return value && Number.isFinite(Date.parse(value)) ? displayTime(value) + ' JST' : '—';
+}
+
+const primary = (href, name) => `<a class="button primary" href="${h(href)}">${h(name)}</a>`;
+const nav = [
+  ['/admin', 'イベント計画', 'events'],
+  ['/admin/compose', '投稿を作る', 'compose'],
+  ['/admin/posts', '投稿状況', 'posts'],
+  ['/admin/templates', 'テンプレート', 'templates']
+];
+
+export function page({ title, user, tab, main, status = 200, notice, issue }) {
+  const signedIn = Boolean(user);
+  const sidebar = signedIn ? `<aside class="sidebar">
+    <a href="/admin" class="brand"><span class="brand-mark">広</span><span>広報ノート</span></a>
+    <nav aria-label="メインメニュー">${nav.map(([url, name, key]) => `<a href="${url}"${key === tab ? ' aria-current="page"' : ''}>${name}</a>`).join('')}</nav>
+    <div class="identity"><span class="avatar">${h([...String(user.name ?? '名')][0])}</span><span><strong>${h(user.name)}</strong><small>${user.manager ? '広報管理' : user.approver ? '承認担当' : 'メンバー'}</small></span>
+    <form method="post" action="/admin/logout"><button class="quiet" type="submit">ログアウト</button></form></div>
+  </aside>` : '';
+  return new Response(`<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${h(title)} | 広報ノート</title><link rel="stylesheet" href="/pr-admin.css"><script src="/pr-admin.js" defer></script></head>
+<body class="${signedIn ? 'app' : 'signin'}">${sidebar}<main id="main">
+${notice ? `<p class="notice" role="${issue ? 'alert' : 'status'}">${h(notice)}</p>` : ''}
+${main}</main></body></html>`, { status, headers: {
+    'content-type': 'text/html; charset=utf-8', 'cache-control': 'private, no-store',
+    'content-security-policy': "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: https://cdn.discordapp.com https://media.discordapp.net; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+    'referrer-policy': 'no-referrer', 'x-content-type-options': 'nosniff'
+  } });
+}
+
+export function entrance(title, message, action = true) {
+  return `<section class="welcome"><div class="brand"><span class="brand-mark">広</span><span>広報ノート</span></div>
+  <h1>${h(title)}</h1><p>${h(message)}</p>
+  ${action ? primary('/admin/login', 'Discordでログイン') : ''}</section>`;
+}
+
+const heading = (title, detail, action = '') => `<header class="heading"><div><h1>${h(title)}</h1><p>${h(detail)}</p></div>${action}</header>`;
+const eventLink = event => `/admin/events/${h(event.id)}`;
+
+export function calendar({ month, today, events, canManage, counts, recent }) {
+  const [year, monthNumber] = month.split('-').map(Number);
+  const start = new Date(Date.UTC(year, monthNumber - 1, 1));
+  const weekday = (start.getUTCDay() + 6) % 7;
+  const days = new Date(Date.UTC(year, monthNumber, 0)).getUTCDate();
+  const grid = Array.from({ length: Math.ceil((weekday + days) / 7) * 7 }, (_, i) => {
+    const day = i - weekday + 1;
+    if (day < 1 || day > days) return '<div class="day outside" aria-hidden="true"></div>';
+    const date = `${month}-${String(day).padStart(2, '0')}`;
+    return `<div class="day${date === today ? ' today' : ''}"><span aria-label="${date}">${day}</span>
+      ${events.filter(event => event.event_date === date).map(event => `<a class="calendar-event" title="${h(event.name)}" href="${eventLink(event)}">${h(event.name)}</a>`).join('')}</div>`;
+  }).join('');
+  const previous = new Date(Date.UTC(year, monthNumber - 2, 1)).toISOString().slice(0, 7);
+  const next = new Date(Date.UTC(year, monthNumber, 1)).toISOString().slice(0, 7);
+  return `${heading('イベント計画', '開催日と投稿の進捗を確認します。', canManage ? primary('/admin/events/new', 'イベントを登録') : '')}
+  <div class="metrics">
+    <a href="/admin/posts?status=pending"><span>承認待ち</span><strong>${counts.waiting}</strong></a>
+    <a href="/admin/posts?status=queued"><span>Buffer登録済み</span><strong>${counts.queued}</strong></a>
+    <a href="/admin/posts?status=issue"><span>要対応</span><strong>${counts.issue}</strong></a>
+  </div>
+  <div class="overview">
+    <section class="surface calendar"><header class="section-heading"><h2>${year}年${monthNumber}月</h2>
+      <div class="actions"><a class="button" href="/admin?month=${previous}">前月</a><a class="button" href="/admin">今月</a><a class="button" href="/admin?month=${next}">翌月</a></div>
+    </header><div class="week">${['月','火','水','木','金','土','日'].map(day => `<span>${day}</span>`).join('')}</div><div class="grid">${grid}</div></section>
+    <aside class="secondary">
+      <section class="surface inset"><h2>今月のイベント</h2>${events.length ? events.map(event => `<a class="agenda" href="${eventLink(event)}"><time>${h(event.event_date.slice(5).replace('-', '/'))}</time><span><strong>${h(event.name)}</strong>${event.location ? `<small>${h(event.location)}</small>` : ''}</span></a>`).join('') : '<p class="muted">今月のイベントはありません。</p>'}</section>
+      <section class="surface inset"><h2>最近の申請</h2>${recent.length ? recent.map(post => `<a class="recent" href="/admin/posts/${h(post.id)}"><span>${label(post.account)}｜${h(post.content || '画像のみ')}</span>${badge(post)}</a>`).join('') : '<p class="muted">表示できる申請はまだありません。</p>'}<a class="text-link" href="/admin/posts">投稿状況を開く</a></section>
+    </aside>
+  </div>`;
+}
+
+export function eventForm(event) {
+  const title = event?.id ? 'イベントを編集' : 'イベントを登録';
+  return `${heading(title, '開催日はカレンダーから選べます。')}
+  <form class="surface form inset narrow" method="post" action="${event?.id ? eventLink(event) : '/admin/events/new'}">
+    <label>イベント名<input name="name" required maxlength="100" value="${h(event?.name)}"></label>
+    <label>開催日<input type="date" name="date" required value="${h(event?.event_date)}"></label>
+    <label>場所 <span class="muted">任意</span><input name="location" maxlength="100" value="${h(event?.location)}"></label>
+    <div class="actions"><button class="primary" type="submit">保存する</button><a class="button" href="${event?.id ? eventLink(event) : '/admin'}">戻る</a></div>
+  </form>`;
+}
+
+export function eventDetail(event, posts, canManage) {
+  return `${heading(event.name, `${event.event_date}${event.location ? ' ／ ' + event.location : ''}`, canManage ? primary(eventLink(event) + '?edit=1', '編集する') : '')}
+  <div class="event-plans">${Object.entries(TEMPLATES).map(([kind, template]) => {
+    const matches = posts.filter(post => post.template_kind === kind);
+    return `<section class="surface inset plan"><h2>${h(template.title)}</h2>
+      ${matches.length ? matches.map(post => `<a class="recent" href="/admin/posts/${h(post.id)}"><span>${h(post.content)}</span>${badge(post)}</a>`).join('') : '<p class="muted">原稿待ち</p>'}
+      ${primary(`/admin/compose?event=${event.id}&kind=${kind}`, '原稿を作る')}</section>`;
+  }).join('')}</div><div class="actions"><a class="button" href="/admin">イベント計画に戻る</a>
+    ${canManage ? `<form method="post" action="${eventLink(event)}" data-confirm="このイベントを削除しますか？">
+      <button class="danger" type="submit" name="action" value="delete">イベントを削除</button></form>` : ''}</div>`;
+}
+
+function eventOptions(events, selected) {
+  return '<option value="">イベントを指定しない</option>' + events.map(event =>
+    `<option value="${h(event.id)}"${event.id === selected ? ' selected' : ''}>${h(event.event_date)}  ${h(event.name)}</option>`).join('');
+}
+
+export function compose({ id, events, eventId, kind, account, content }) {
+  return `${heading('投稿を作る', '本文と画像を確認して、承認チャンネルに送ります。')}
+  <form class="surface inset template-filter" action="/admin/compose" method="get">
+    <label>テンプレート<select name="kind"><option value="">自由投稿</option>${Object.entries(TEMPLATES).map(([key, template]) => `<option value="${key}"${key === kind ? ' selected' : ''}>${template.title}</option>`).join('')}</select></label>
+    <label>対象イベント<select name="event">${eventOptions(events, eventId)}</select></label>
+    <button type="submit">本文に反映</button>
+  </form>
+  <div class="compose">
+    <form id="compose" class="surface inset form" method="post" action="/admin/compose" enctype="multipart/form-data">
+      <input type="hidden" name="id" value="${h(id)}"><input type="hidden" name="kind" value="${h(kind)}"><input type="hidden" name="event" value="${h(eventId)}">
+      <label>投稿先<select id="account" name="account"><option value="main">メイン</option><option value="sub"${account === 'sub' ? ' selected' : ''}>サブ</option></select></label>
+      <label>本文<textarea id="compose-text" name="content" maxlength="1500" rows="9" placeholder="Xに公開する文章を入力">${h(content)}</textarea></label>
+      <p class="muted" id="length" aria-live="polite">送信時にXの文字数を確認します。</p>
+      <label>画像 <span class="muted">JPEG・PNGを1枚、5 MBまで</span><input id="compose-image" name="image" type="file" accept=".jpg,.jpeg,.png,image/png,image/jpeg"></label>
+      <div class="actions"><button class="primary" type="submit">承認に送る</button><a class="button" href="/admin/posts">投稿状況</a></div>
+    </form>
+    <section class="surface inset preview" aria-labelledby="preview-title"><h2 id="preview-title">投稿プレビュー</h2>
+      <p id="preview-account" class="preview-account">${label(account)}</p><p id="preview-text" class="post-body">${h(content || '入力した本文がここに表示されます。')}</p>
+      <img id="preview-image" hidden alt="添付した投稿画像">
+    </section>
+  </div>`;
+}
+
+export function postsPage(posts, account, status, offset) {
+  return `${heading('投稿状況', 'DiscordとWebから送った申請を確認します。', primary('/admin/compose', '投稿を作る'))}
+  <form method="get" class="surface inset template-filter"><label>投稿先<select name="account">
+    ${[['', 'すべて'], ['main','メイン'], ['sub','サブ']].map(([value, name]) => `<option value="${value}"${account === value ? ' selected' : ''}>${name}</option>`).join('')}
+  </select></label><label>状態<select name="status">
+    ${[['','すべて'],['pending','承認待ち'],['queued','Buffer登録済み'],['issue','要対応'],['rejected','差し戻し・終了']].map(([value, name]) => `<option value="${value}"${status === value ? ' selected' : ''}>${name}</option>`).join('')}
+  </select></label><button type="submit">絞り込む</button></form>
+  <section class="surface inset">${posts.length ? `<div class="post-list">${posts.map(post => `<a class="post-row" href="/admin/posts/${h(post.id)}">
+    <span class="account">${label(post.account)}</span><span class="post-row-text">${h(post.content || '画像のみ')}</span>${badge(post)}
+    <span class="muted">${h(time(post.live?.sentAt ?? post.live?.dueAt))}</span></a>`).join('')}</div>` : '<p class="muted">該当する投稿はありません。</p>'}</section>
+  <div class="actions pagination">${offset ? `<a class="button" href="/admin/posts?${h(new URLSearchParams({ account, status, offset: Math.max(0, offset - 12) }))}">前へ</a>` : ''}
+  ${posts.length === 12 ? `<a class="button" href="/admin/posts?${h(new URLSearchParams({ account, status, offset: offset + 12 }))}">次へ</a>` : ''}</div>`;
+}
+
+export function postDetail({ post, review, user, events, eventId, discordUrl }) {
+  return `${heading(`${label(post.account)}の投稿申請`, '公開予定と承認内容を確認します。')}
+  <div class="compose">
+    <article class="surface inset"><div class="section-heading"><h2>投稿内容</h2>${badge(post)}</div>
+    <p class="post-body">${h(post.content || '画像のみ')}</p>
+    ${review?.imageUrls?.[0] ? `<img class="post-image" src="${h(review.imageUrls[0])}" alt="投稿の添付画像">` : ''}
+    ${discordUrl ? `<p><a class="text-link" href="${h(discordUrl)}">Discordの承認カードを開く</a></p>` : ''}</article>
+    <section class="surface inset form"><h2>確認と承認</h2>
+      ${post.live ? `<dl><dt>公開予定・公開時刻</dt><dd>${h(time(post.live.sentAt ?? post.live.dueAt))}</dd></dl>` : ''}
+      ${post.status === 'pending' && post.error ? `<p class="notice">${h(post.error)}</p>` : ''}
+      ${post.status === 'rejected' && post.error?.startsWith('review:') ? `<p class="notice">差し戻し理由　${h(post.error.slice(7))}</p>` : ''}
+      ${user.approver && post.status === 'pending' ? `<form method="post" class="form">
+        ${events.length ? `<label>関連イベント<select name="event">${eventOptions(events, eventId)}</select></label>` : ''}
+        <button class="primary" name="decision" value="approve" type="submit">承認して予約</button>
+        <label>差し戻しの理由<textarea name="reason" maxlength="300" rows="3" placeholder="修正してほしい点"></textarea></label>
+        <button class="danger" name="decision" value="reject" type="submit">差し戻す</button>
+      </form>` : '<p class="muted">現在の状態を表示しています。</p>'}
+    </section>
+  </div><p><a class="text-link" href="/admin/posts">投稿状況に戻る</a></p>`;
+}
+
+export function templatesPage(templates, manager) {
+  return `${heading('テンプレート', 'イベント投稿の文章を用意します。')}
+  <div class="event-plans">${templates.map(template => `<section class="surface inset plan"><h2>${h(TEMPLATES[template.kind].title)}</h2>
+  ${manager ? `<form class="form" method="post"><input type="hidden" name="kind" value="${h(template.kind)}">
+    <label>テンプレート本文<textarea name="body" maxlength="1500" rows="8" required>${h(template.body)}</textarea></label>
+    <p class="muted">差し込み項目は {{イベント名}}、{{開催日}}、{{場所}} です。</p><button type="submit">保存する</button>
+  </form>` : `<p class="post-body">${h(template.body)}</p>`}
+  <p><a class="text-link" href="/admin/compose?kind=${h(template.kind)}">このテンプレートを使う</a></p></section>`).join('')}</div>`;
+}

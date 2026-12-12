@@ -920,7 +920,7 @@ export default { async fetch(request, env, ctx) {
     const preview = templatePreview(content, length, undefined, length.valid ? '' : '投稿条件を満たしていません。「本文・画像を編集」から修正できます。', context);
     return i.message ? updateMessage(preview) : privateMessage(preview);
   }
-  if (i.type === 2 && i.data?.name === '投稿申請') {
+  if (i.type === 2 && ['投稿申請', 'toukou'].includes(i.data?.name)) {
     const opts = Object.fromEntries((i.data.options || []).map(o => [o.name, o.value]));
     if (opts.本文 === undefined) {
       if (!['main', 'sub'].includes(opts.投稿先)) return response(ephemeral('投稿先を確認してください。'));

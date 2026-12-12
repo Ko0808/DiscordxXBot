@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign } from 'node:crypto';
 import worker from '../worker/index.js';
+import { readFile } from 'node:fs/promises';
 
 function signedInteraction(privateKey, payload) {
   const raw = JSON.stringify(payload);
@@ -36,6 +37,18 @@ test('未加工のリクエストでDiscord署名を検証し、PINGに応答す
   const missing = await worker.fetch(request(signature), {}, {});
   assert.equal(missing.status, 401);
   assert.deepEqual(warning.mock.calls[1].arguments, ['Discord signature rejected', 'missing_public_key']);
+});
+
+test('/toukouは投稿申請と同じ設定と処理を使う', async () => {
+  const commands = JSON.parse(await readFile(new URL('../worker/commands.json', import.meta.url), 'utf8'));
+  const original = commands.find(command => command.name === '投稿申請');
+  const alias = commands.find(command => command.name === 'toukou');
+  assert.deepEqual({ ...alias, name: original.name }, original);
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const env = { DISCORD_PUBLIC_KEY: publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('hex'), DISCORD_GUILD_ID: '123' };
+  const command = name => ({ type: 2, guild_id: '123', data: { name, options: [] } });
+  assert.deepEqual(await runInteraction(signedInteraction(privateKey, command('toukou')), env),
+    await runInteraction(signedInteraction(privateKey, command('投稿申請')), env));
 });
 
 test('本人の最新メッセージを承認チャンネルに送り、応答を本人だけに表示する', async t => {

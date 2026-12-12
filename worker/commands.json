@@ -16,6 +16,14 @@
     ]
   },
   {
+    "name": "toukou",
+    "description": "Xへの投稿案を申請します",
+    "type": 1,
+    "options": [
+      { "type": 3, "name": "投稿先", "description": "投稿するXアカウント", "required": true, "choices": [{ "name": "メイン", "value": "main" }, { "name": "サブ", "value": "sub" }] }
+    ]
+  },
+  {
     "name": "テンプレート",
     "description": "イベント投稿の文章を作成します",
     "type": 1,

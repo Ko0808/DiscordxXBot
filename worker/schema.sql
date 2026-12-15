@@ -58,3 +58,9 @@ CREATE TABLE IF NOT EXISTS post_schedule_rules (
   post_id TEXT PRIMARY KEY REFERENCES posts(id) ON DELETE CASCADE,
   mode TEXT NOT NULL, start_at TEXT, end_at TEXT, fixed_at TEXT, days_before INTEGER
 );
+
+CREATE TABLE IF NOT EXISTS discord_member_cache (
+  cache_key TEXT PRIMARY KEY,
+  member_json TEXT NOT NULL,
+  expires_at INTEGER NOT NULL
+);

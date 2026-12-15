@@ -106,6 +106,8 @@ test('WebでDiscordログインし、現在のロールでイベントと共通�
   const checksAfterFirstPage = memberChecks;
   await call('/admin');
   assert.equal(memberChecks, checksAfterFirstPage);
+  assert.equal((await call('/admin/length', form({ content: 'test' }))).status, 200);
+  assert.equal(memberChecks, checksAfterFirstPage);
 
   const fields = { name: '試食会', date: '2035-12-20', location: 'ホール' };
   assert.equal((await call('/admin/events/new', form(fields, 'https://another.example'))).status, 403);
@@ -146,7 +148,7 @@ test('WebでDiscordログインし、現在のロールでイベントと共通�
   assert.equal((await call('/admin/materials')).status, 403);
   assert.equal((await call('/admin/materials/301/image')).status, 403);
   roles = ['77'];
-  assert.equal((await call('/admin/length', form({ content: 'test' }))).status, 200);
+  assert.equal((await call('/admin/materials/0/dismiss', form({}))).status, 303);
   assert.match(await (await call('/admin/materials')).text(), /素材の本文/);
   assert.equal((await call('/admin/materials/301/image')).status, 200);
   assert.match(await (await call('/admin/compose?material=301')).text(), /素材の本文/);

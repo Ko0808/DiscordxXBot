@@ -5,6 +5,10 @@ const encoder = new TextEncoder();
 // Writes always bypass it so a revoked role cannot approve or change data.
 const memberCache = new Map();
 const MEMBER_CACHE_MS = 10_000;
+const SHARED_CACHE_MS = 60_000;
+const cacheTable = db => db.prepare(`CREATE TABLE IF NOT EXISTS discord_member_cache (
+  cache_key TEXT PRIMARY KEY, member_json TEXT NOT NULL, expires_at INTEGER NOT NULL
+)`).run();
 
 export class AdminError extends Error {
   constructor(status, message) {
@@ -126,15 +130,30 @@ export async function signedInMember(request, env) {
   const session = await open(request, env);
   if (!session) return null;
   const key = encode(await crypto.subtle.digest('SHA-256', encoder.encode(`${env.DISCORD_GUILD_ID}\0${session.token}`)));
-  if (request.method !== 'GET') memberCache.delete(key);
+  const readOnly = request.method === 'GET' || (request.method === 'POST' && new URL(request.url).pathname === '/admin/length');
+  if (!readOnly) memberCache.delete(key);
   const cached = memberCache.get(key);
-  let member = request.method === 'GET' && cached?.expires > Date.now() ? cached.member : null;
+  let member = readOnly && cached?.expires > Date.now() ? cached.member : null;
+  await cacheTable(env.DB);
+  if (!member && readOnly) {
+    const row = await env.DB.prepare('SELECT member_json FROM discord_member_cache WHERE cache_key = ? AND expires_at > ?').bind(key, Date.now()).first();
+    if (row) {
+      try { const parsed = JSON.parse(row.member_json); if (Array.isArray(parsed.roles)) member = parsed; } catch {}
+    }
+  }
   if (!member) {
     member = await discordIdentity(`/users/@me/guilds/${env.DISCORD_GUILD_ID}/member`, session.token);
     if (member && Array.isArray(member.roles)) {
+      await env.DB.prepare('DELETE FROM discord_member_cache WHERE expires_at <= ?').bind(Date.now()).run();
+      await env.DB.prepare(`INSERT INTO discord_member_cache (cache_key, member_json, expires_at) VALUES (?, ?, ?)
+        ON CONFLICT(cache_key) DO UPDATE SET member_json = excluded.member_json, expires_at = excluded.expires_at`)
+        .bind(key, JSON.stringify({ roles: member.roles, nick: member.nick ?? null }), Math.min(session.expires, Date.now() + SHARED_CACHE_MS)).run();
       if (memberCache.size >= 256) memberCache.delete(memberCache.keys().next().value);
       memberCache.set(key, { member, expires: Math.min(session.expires, Date.now() + MEMBER_CACHE_MS) });
-    } else memberCache.delete(key);
+    } else {
+      memberCache.delete(key);
+      await env.DB.prepare('DELETE FROM discord_member_cache WHERE cache_key = ?').bind(key).run();
+    }
   }
   if (!member) return null;
   if (!Array.isArray(member.roles)) throw new AdminError(503, 'Discordロールを確認できませんでした。');

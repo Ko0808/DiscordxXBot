@@ -43,6 +43,7 @@ test('WebでDiscordログインし、現在のロールでイベントと共通�
   let tokenCalls = 0;
   let incompleteSchedule = false;
   let rateLimited = false;
+  let memberChecks = 0;
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     assert.equal(options.redirect, 'manual');
     if (String(url).endsWith('/oauth2/token')) {
@@ -52,7 +53,7 @@ test('WebでDiscordログインし、現在のロールでイベントと共通�
       return Response.json({ access_token: 'secret-access-token', expires_in: 600 });
     }
     if (String(url).endsWith('/users/@me')) return Response.json({ id: '789', username: '<admin>' });
-    if (String(url).endsWith('/users/@me/guilds/123/member')) return rateLimited ? Response.json({}, { status: 429 }) : Response.json({ roles });
+    if (String(url).endsWith('/users/@me/guilds/123/member')) { memberChecks++; return rateLimited ? Response.json({}, { status: 429 }) : Response.json({ roles }); }
     if (url === 'https://discord.com/api/v10/channels/100/messages/301') return Response.json({ author: { id: '999' }, attachments: [{ id: '302', url: attachmentUrl }] });
     if (url === 'https://discord.com/api/v10/channels/2222/messages') {
       const payload = typeof options.body === 'string' ? JSON.parse(options.body) : JSON.parse(options.body.get('payload_json'));
@@ -102,6 +103,9 @@ test('WebでDiscordログインし、現在のロールでイベントと共通�
   assert.doesNotMatch(sessionHeader, /secret-access-token/);
   session = sessionHeader.split(';')[0];
   assert.match(await (await call('/admin')).text(), /&lt;admin&gt;/);
+  const checksAfterFirstPage = memberChecks;
+  await call('/admin');
+  assert.equal(memberChecks, checksAfterFirstPage);
 
   const fields = { name: '試食会', date: '2035-12-20', location: 'ホール' };
   assert.equal((await call('/admin/events/new', form(fields, 'https://another.example'))).status, 403);
@@ -138,9 +142,11 @@ test('WebでDiscordログインし、現在のロールでイベントと共通�
   db.prepare('INSERT INTO materials (id, author_id, channel_id, account, content, has_image, attachment_id) VALUES (?, ?, ?, ?, ?, ?, ?)')
     .run('301', '999', '100', 'main', '素材の本文', 1, '302');
   roles = [];
+  assert.equal((await call('/admin/materials/301/dismiss', form({}))).status, 403);
   assert.equal((await call('/admin/materials')).status, 403);
   assert.equal((await call('/admin/materials/301/image')).status, 403);
   roles = ['77'];
+  assert.equal((await call('/admin/length', form({ content: 'test' }))).status, 200);
   assert.match(await (await call('/admin/materials')).text(), /素材の本文/);
   assert.equal((await call('/admin/materials/301/image')).status, 200);
   assert.match(await (await call('/admin/compose?material=301')).text(), /素材の本文/);
@@ -169,7 +175,7 @@ test('WebでDiscordログインし、現在のロールでイベントと共通�
   assert.equal(bufferCalls, before);
   assert.equal(db.prepare('SELECT status FROM posts WHERE id = ?').get('305').status, 'pending');
   rateLimited = true;
-  const limited = await call('/admin');
+  const limited = await call('/admin/events/new', form(fields));
   assert.equal(limited.status, 503);
   assert.match(await limited.text(), /一時的に制限/);
 });

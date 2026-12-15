@@ -1,6 +1,10 @@
 const SESSION = '__Host-pr_session';
 const LOGIN = '__Host-pr_login';
 const encoder = new TextEncoder();
+// Short-lived, per-isolate read cache avoids repeated Discord checks during page navigation.
+// Writes always bypass it so a revoked role cannot approve or change data.
+const memberCache = new Map();
+const MEMBER_CACHE_MS = 10_000;
 
 export class AdminError extends Error {
   constructor(status, message) {
@@ -121,7 +125,17 @@ export async function completeLogin(request, env) {
 export async function signedInMember(request, env) {
   const session = await open(request, env);
   if (!session) return null;
-  const member = await discordIdentity(`/users/@me/guilds/${env.DISCORD_GUILD_ID}/member`, session.token);
+  const key = encode(await crypto.subtle.digest('SHA-256', encoder.encode(`${env.DISCORD_GUILD_ID}\0${session.token}`)));
+  if (request.method !== 'GET') memberCache.delete(key);
+  const cached = memberCache.get(key);
+  let member = request.method === 'GET' && cached?.expires > Date.now() ? cached.member : null;
+  if (!member) {
+    member = await discordIdentity(`/users/@me/guilds/${env.DISCORD_GUILD_ID}/member`, session.token);
+    if (member && Array.isArray(member.roles)) {
+      if (memberCache.size >= 256) memberCache.delete(memberCache.keys().next().value);
+      memberCache.set(key, { member, expires: Math.min(session.expires, Date.now() + MEMBER_CACHE_MS) });
+    } else memberCache.delete(key);
+  }
   if (!member) return null;
   if (!Array.isArray(member.roles)) throw new AdminError(503, 'Discordロールを確認できませんでした。');
   return {

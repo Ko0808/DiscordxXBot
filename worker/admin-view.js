@@ -7,9 +7,9 @@ export const h = value => String(value ?? '').replace(/[&<>"']/g, char => ({
 
 const label = account => account === 'sub' ? 'サブ' : 'メイン';
 const statuses = {
-  pending: ['承認待ち', 'waiting'], processing: ['予約処理中', 'waiting'],
+  superseded: ['修正済み', 'neutral'], pending: ['承認待ち', 'waiting'], processing: ['予約処理中', 'waiting'],
   queued: ['Buffer登録済み', 'good'], scheduled: ['予約済み', 'good'], sending: ['公開処理中', 'waiting'],
-  sent: ['公開済み', 'good'], rejected: ['差し戻し・終了', 'neutral'], unknown: ['要対応', 'issue'],
+  sent: ['公開済み', 'good'], rejected: ['差し戻し', 'neutral'], unknown: ['要対応', 'issue'],
   error: ['公開に失敗', 'issue'], draft: ['Bufferで下書き', 'neutral'], needs_approval: ['Bufferで承認待ち', 'waiting']
 };
 
@@ -125,38 +125,59 @@ function eventOptions(events, selected) {
     `<option value="${h(event.id)}"${event.id === selected ? ' selected' : ''}>${h(event.event_date)}  ${h(event.name)}</option>`).join('');
 }
 
-export function materialsPage(materials) {
+export function materialsPage(materials, requests, nonce) {
   return `${heading('素材を確認', 'メンバーから届いた素材を確認し、投稿案を作ります。')}
-  <section class="surface inset">${materials.length ? materials.map(item => `<div class="recent"><span>${h(item.content || '画像のみ')}<br><small>提出者 ${h(item.author_id)}｜${item.status === 'new' ? '未確認' : '送信結果を要確認'}</small></span>${item.status === 'new' ? `<a class="button" href="/admin/compose?material=${h(item.id)}">投稿案を作る</a><form method="post" action="/admin/materials/${h(item.id)}/dismiss" data-confirm="この素材を見送りますか？"><button type="submit">見送る</button></form>` : ''}</div>`).join('') : '<p class="muted">素材はまだありません。</p>'}</section>`;
+  <details class="surface inset"><summary>素材を募集する</summary>
+    <form class="form" action="/admin/requests" method="post" data-confirm="Discordの素材受付チャンネルに募集を送信しますか？">
+      <input type="hidden" name="nonce" value="${h(nonce)}">
+      <label>募集内容<textarea name="title" rows="3" maxlength="500" required placeholder="例：試食会の告知に使うポスターを1枚お願いします"></textarea></label>
+      <label>提出締切（日本時間）<input type="datetime-local" name="deadline" required></label>
+      <p class="muted">募集への返信にBotのメンションを入れてもらうと、素材と募集が紐づきます。</p>
+      <button class="primary">Discordで募集する</button>
+    </form></details>
+  ${requests.length ? `<section class="surface inset"><h2>募集状況</h2>${requests.map(q => {
+    const open = !q.closed && Date.parse(q.deadline) > Date.now();
+    return `<div class="recent"><span>${h(q.title)}<br><small>${open ? '募集中' : '締切済み'}｜${time(q.deadline)}｜提出 ${q.total} 件</small></span>
+      ${open ? `<form action="/admin/requests/${h(q.id)}/close" method="post" data-confirm="この募集を締め切りますか？"><button>締め切る</button></form>` : ''}</div>`;
+  }).join('')}</section>` : ''}
+  <section class="surface inset"><h2>届いた素材</h2>${materials.length ? materials.map(item => `<div class="recent"><span>${h(item.content || '画像のみ')}<br><small>${h(item.title || "自主提出")}｜提出者 ${h(item.author_id)}｜${item.status === 'new' ? '未確認' : '送信結果を要確認'}</small></span>${item.status === 'new' ? `<a class="button" href="/admin/compose?material=${h(item.id)}">投稿案を作る</a><form method="post" action="/admin/materials/${h(item.id)}/dismiss" data-confirm="素材を見送り、提出者にDiscordで通知しますか？"><button type="submit">見送る</button></form>` : ''}</div>`).join('') : '<p class="muted">素材はまだありません。</p>'}</section>`;
 }
 
-export function compose({ id, events, eventId, kind, account, content, material }) {
-  return `${heading('投稿を作る', '本文と画像を確認して、承認チャンネルに送ります。')}
-  ${material ? '' : `<form class="surface inset template-filter" action="/admin/compose" method="get">
+export function compose({ id, events, eventId, kind, account, content, material, previous, rule, removeImage }) {
+  const image = previous?.images[0] || (material?.has_image ? `/admin/materials/${material.id}/image` : '');
+  const local = value => value ? new Date(Date.parse(value) + 9 * 3600000).toISOString().slice(0,16) : '';
+  const selected = mode => rule?.mode === mode ? ' selected' : '';
+  return `${heading(previous ? '投稿案を修正' : '投稿を作る', '本文と画像を確認して、承認チャンネルに送ります。')}
+  ${previous ? `<p>修正前の申請は履歴に残ります。<a href="/admin/posts/${h(previous.id)}">元の申請を確認</a></p>` : ''}
+  ${material || previous ? '' : `<form class="surface inset template-filter" action="/admin/compose" method="get">
     <label>テンプレート<select name="kind"><option value="">自由投稿</option>${Object.entries(TEMPLATES).map(([key, template]) => `<option value="${key}"${key === kind ? ' selected' : ''}>${template.title}</option>`).join('')}</select></label>
     <label>対象イベント<select name="event">${eventOptions(events, eventId)}</select></label>
     <button type="submit">本文に反映</button>
   </form>`}
   <div class="compose">
     <form id="compose" class="surface inset form" method="post" action="/admin/compose" enctype="multipart/form-data">
+      ${previous ? `<input type="hidden" name="previous" value="${h(previous.id)}">` : ''}
       <input type="hidden" name="id" value="${h(id)}"><input type="hidden" name="kind" value="${h(kind)}">${material ? `<input type="hidden" name="material" value="${h(material.id)}">` : ''}
       <label>投稿先<select id="account" name="account"><option value="main">メイン</option><option value="sub"${account === 'sub' ? ' selected' : ''}>サブ</option></select></label>
       <label>対象イベント<select name="event">${eventOptions(events, eventId)}</select></label>
       <label>本文<textarea id="compose-text" name="content" maxlength="1500" rows="9" placeholder="Xに公開する文章を入力">${h(content)}</textarea></label>
       <p class="muted" id="length" aria-live="polite">送信時にXの文字数を確認します。</p>
-      <label>画像 <span class="muted">JPEG・PNGを1枚、5 MBまで${material?.has_image ? '。選択すると素材の画像を差し替えます' : ''}</span><input id="compose-image" name="image" type="file" accept=".jpg,.jpeg,.png,image/png,image/jpeg"></label>
-      ${material?.has_image ? `<label><input type="checkbox" name="remove_image" value="1"> 素材の画像を使用しない</label>` : ''}
-      <label>予約方法<select name="schedule_mode"><option value="auto">空き時間に自動配置</option><option value="fixed">日時指定</option><option value="countdown">イベント開催日から逆算</option></select></label>
+      <label>画像 <span class="muted">JPEG・PNGを1枚、5 MBまで${image ? '。選択すると画像を差し替えます' : ''}</span><input id="compose-image" name="image" type="file" accept=".jpg,.jpeg,.png,image/png,image/jpeg"></label>
+      ${previous?.missing ? '<p class="notice">前の添付を確認できません。画像を再添付するか、画像なしを選択してください。</p>' : ''}
+      ${image || previous?.missing ? `<label><input type="checkbox" name="remove_image" value="1"${removeImage ? ' checked' : ''}> 元の画像を使用しない</label>` : ''}
+      <label>予約方法<select name="schedule_mode"><option value="auto"${selected('auto')}>空き時間に自動配置</option><option value="fixed"${selected('fixed')}>日時指定</option><option value="countdown"${selected('countdown')}>イベント開催日から逆算</option></select></label>
       <p class="muted">日時は日本時間です。自動配置は開始・期限、日時指定は指定日時、逆算は日数を入力してください。</p>
-      <label data-schedule="auto">投稿可能な開始日時<input type="datetime-local" name="start_at"></label>
-      <label data-schedule="auto">投稿期限<input type="datetime-local" name="end_at"></label>
-      <label data-schedule="fixed">指定日時<input type="datetime-local" name="fixed_at"></label>
-      <label data-schedule="countdown">開催何日前か<input type="number" name="days_before" min="1" max="365"></label>
-      <div class="actions"><button class="primary" type="submit">承認に送る</button><a class="button" href="/admin/posts">投稿状況</a></div>
+      <label data-schedule="auto">投稿可能な開始日時<input type="datetime-local" name="start_at" value="${local(rule?.start_at)}"></label>
+      <label data-schedule="auto">投稿期限<input type="datetime-local" name="end_at" value="${local(rule?.end_at)}"></label>
+      <div id="slot-panel"><p class="muted">候補は毎日12・15・18・21時。5分より先で、他の予約から60分以上離れた最初の枠を選びます。</p>
+        <button type="button" id="check-slot">空き枠を確認</button><p aria-live="polite" id="slot-result"></p></div>
+      <label data-schedule="fixed">指定日時<input type="datetime-local" name="fixed_at" value="${local(rule?.fixed_at)}"></label>
+      <label data-schedule="countdown">開催何日前か<input type="number" name="days_before" value="${h(rule?.days_before)}" min="1" max="365"></label>
+      <div class="actions"><button class="primary" type="submit">${previous ? '修正して再申請' : '承認に送る'}</button><a class="button" href="/admin/posts">投稿状況</a></div>
     </form>
     <section class="surface inset preview" aria-labelledby="preview-title"><h2 id="preview-title">投稿プレビュー</h2>
       <p id="preview-account" class="preview-account">${label(account)}</p><p id="preview-text" class="post-body">${h(content || '入力した本文がここに表示されます。')}</p>
-      <img id="preview-image" ${material?.has_image ? `src="/admin/materials/${h(material.id)}/image"` : 'hidden'} alt="添付した投稿画像">
+      <img id="preview-image" ${image ? `src="${h(image)}" ${removeImage ? 'hidden' : ''}` : 'hidden'} alt="添付した投稿画像">
     </section>
   </div>`;
 }
@@ -166,7 +187,7 @@ export function postsPage(posts, account, status, offset) {
   <form method="get" class="surface inset template-filter"><label>投稿先<select name="account">
     ${[['', 'すべて'], ['main','メイン'], ['sub','サブ']].map(([value, name]) => `<option value="${value}"${account === value ? ' selected' : ''}>${name}</option>`).join('')}
   </select></label><label>状態<select name="status">
-    ${[['','すべて'],['pending','承認待ち'],['queued','Buffer登録済み'],['issue','要対応'],['rejected','差し戻し・終了']].map(([value, name]) => `<option value="${value}"${status === value ? ' selected' : ''}>${name}</option>`).join('')}
+    ${[['','すべて'],['pending','承認待ち'],['queued','Buffer登録済み'],['issue','要対応'],['rejected','差し戻し']].map(([value, name]) => `<option value="${value}"${status === value ? ' selected' : ''}>${name}</option>`).join('')}
   </select></label><button type="submit">絞り込む</button></form>
   <section class="surface inset">${posts.length ? `<div class="post-list">${posts.map(post => `<a class="post-row" href="/admin/posts/${h(post.id)}">
     <span class="account">${label(post.account)}</span><span class="post-row-text">${h(post.content || '画像のみ')}</span>${badge(post)}
@@ -175,7 +196,7 @@ export function postsPage(posts, account, status, offset) {
   ${posts.length === 12 ? `<a class="button" href="/admin/posts?${h(new URLSearchParams({ account, status, offset: offset + 12 }))}">次へ</a>` : ''}</div>`;
 }
 
-export function postDetail({ post, review, user, events, eventId, discordUrl, scheduleRule }) {
+export function postDetail({ revisions, post, review, user, events, eventId, discordUrl, scheduleRule }) {
   return `${heading(`${label(post.account)}の投稿申請`, '公開予定と承認内容を確認します。')}
   <div class="compose">
     <article class="surface inset"><div class="section-heading"><h2>投稿内容</h2>${badge(post)}</div>
@@ -187,6 +208,8 @@ export function postDetail({ post, review, user, events, eventId, discordUrl, sc
       ${scheduleRule ? `<p>予約方法：${h(scheduleRule.mode === 'auto' ? `自動配置 ${time(scheduleRule.start_at)} 〜 ${time(scheduleRule.end_at)}` : scheduleRule.mode === 'fixed' ? `日時指定 ${time(scheduleRule.fixed_at)}` : `イベントの${scheduleRule.days_before}日前 18:00 JST`)}</p>` : ''}
       ${post.status === 'pending' && post.error ? `<p class="notice">${h(post.error)}</p>` : ''}
       ${post.status === 'rejected' && post.error?.startsWith('review:') ? `<p class="notice">差し戻し理由　${h(post.error.slice(7))}</p>` : ''}
+      ${revisions.map(r => r.post_id === post.id ? primary('/admin/posts/' + r.previous_id, '修正前の申請') : primary('/admin/posts/' + r.post_id, '修正後の申請')).join('')}
+      ${user.manager && !post.buffer_id && (post.status === 'rejected' || (post.status === 'pending' && post.error)) ? primary('/admin/compose?previous=' + post.id, '修正して再申請') : ''}
       ${user.approver && post.status === 'pending' ? `<form method="post" class="form">
         ${events.length ? `<label>関連イベント<select name="event">${eventOptions(events, eventId)}</select></label>` : ''}
         <button class="primary" name="decision" value="approve" type="submit">承認して予約</button>

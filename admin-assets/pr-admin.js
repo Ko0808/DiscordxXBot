@@ -8,10 +8,50 @@ if (form) {
   const previewImage = document.querySelector('#preview-image');
   const originalImage = previewImage.getAttribute('src');
   const scheduleMode = form.querySelector('[name="schedule_mode"]');
+  const slots = document.querySelector('#slot-panel');
+  const result = document.querySelector('#slot-result');
+  const start = form.elements.start_at;
+  const end = form.elements.end_at;
+  const submit = form.querySelector('button[type="submit"]');
+  let sequence = 0;
+  let timer;
+  async function checkSlot() {
+    clearTimeout(timer);
+    const request = ++sequence;
+    if (!start.value || !end.value) {
+      result.textContent = '開始日時と期限を指定してください。';
+      return;
+    }
+    submit.disabled = true;
+    result.textContent = '空き枠を確認中…';
+    try {
+      const response = await fetch('/admin/slots?' + new URLSearchParams({
+        account: account.value, start_at: start.value, end_at: end.value
+      }));
+      const data = await response.json();
+      if (request !== sequence) return;
+      submit.disabled = !data.slot;
+      result.textContent = data.issue || '最初の候補　' + new Date(data.slot).toLocaleString('ja-JP', {
+        timeZone: 'Asia/Tokyo', dateStyle: 'medium', timeStyle: 'short'
+      }) + ' JST（承認時に再確認します）';
+    } catch {
+      if (request === sequence) result.textContent = '空き枠を確認できません。再確認してください。';
+    }
+  }
+  document.querySelector('#check-slot').addEventListener('click', checkSlot);
+  for (const input of [start, end, account]) input.addEventListener('input', updateSchedule);
   function updateSchedule() {
+    sequence++;
+    clearTimeout(timer);
+    slots.hidden = scheduleMode.value !== 'auto';
+    result.textContent = '';
+    submit.disabled = !slots.hidden;
+    if (!slots.hidden && start.value && end.value) timer = setTimeout(checkSlot, 500);
     for (const group of form.querySelectorAll('[data-schedule]')) {
       group.hidden = group.dataset.schedule !== scheduleMode.value;
-      group.querySelector('input').required = !group.hidden;
+      const input = group.querySelector('input');
+      input.required = !group.hidden;
+      input.disabled = group.hidden;
     }
   }
   scheduleMode.addEventListener('change', updateSchedule);

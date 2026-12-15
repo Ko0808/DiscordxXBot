@@ -83,3 +83,14 @@ CREATE TABLE IF NOT EXISTS admin_member_limits (
   guild_id TEXT PRIMARY KEY,
   retry_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS material_requests (
+  id TEXT PRIMARY KEY, title TEXT NOT NULL, deadline TEXT NOT NULL, closed INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS material_responses (
+  material_id TEXT PRIMARY KEY, request_id TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS post_revisions (
+  previous_id TEXT PRIMARY KEY, post_id TEXT UNIQUE NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+  root_id TEXT NOT NULL, previous_status TEXT NOT NULL
+);

@@ -3,7 +3,7 @@ import { AdminError, adminOrigin, beginLogin, completeLogin, redirectTo, signedI
 import { bufferQuery, countdownDays, eventDateFromInput, localDate } from './scheduling.js';
 import { TEMPLATES } from './event-ui.js';
 import { calendar, compose, entrance, eventDetail, eventForm, h, page, postDetail, postsPage, templatesPage, materialsPage } from './admin-view.js';
-import { materialsTable } from './materials.js';
+import { materialsTable, requestTables, announce, revisionTable, notifyAuthor } from './materials.js';
 
 const numeric = value => typeof value === 'string' && /^\d{1,22}$/.test(value);
 const newId = () => ((BigInt(Date.now()) << 24n) | BigInt(crypto.getRandomValues(new Uint32Array(1))[0] & 0xffffff)).toString();
@@ -126,7 +126,7 @@ async function showCompose(env, services, user, given, notice, code) {
     ? fillTemplate((await templates(env.DB)).find(item => item.kind === kind).body, events.find(event => event.id === eventId))
     : '';
   return page({ title: '投稿を作る', user, tab: 'compose', notice, issue: Boolean(notice), status: code,
-    main: compose({ id, events, eventId, kind, account, material: given.material, content: given.content ?? initial }) });
+    main: compose({ previous: given.previous, rule: given.rule, removeImage: given.removeImage, id, events, eventId, kind, account, material: given.material, content: given.content ?? initial }) });
 }
 
 async function materialImage(env, services, material) {
@@ -142,9 +142,43 @@ async function materialImage(env, services, material) {
   catch { throw new AdminError(409, '素材の画像を取得できません。画像を再送してください。'); }
 }
 
+async function loadPrevious(env, services, user, id) {
+  if (!user.manager || !numeric(id)) throw new AdminError(403, '再申請には広報担当ロールが必要です。');
+  await revisionTable(env.DB);
+  await services.scheduleRulesTable(env.DB);
+  await services.eventLinksTable(env.DB);
+  const post = await env.DB.prepare(`SELECT p.*, COALESCE(r.root_id,p.id) AS root_id, l.event_id, l.template_kind
+    FROM posts p LEFT JOIN post_revisions r ON p.id = r.post_id LEFT JOIN post_event_links l ON p.id = l.post_id
+    WHERE p.id = ? AND p.buffer_id IS NULL AND (p.status = 'rejected' OR (p.status = 'pending' AND p.error IS NOT NULL))`).bind(id).first();
+  if (!post) throw new AdminError(409, 'この申請は修正できません。最新の投稿状況を確認してください。');
+  const review = await services.webReview(env, id).catch(() => null);
+  post.review = review;
+  post.images = review?.imageUrls ?? [];
+  post.missing = !review || (review.message.attachments?.length && !post.images.length);
+  post.rule = await env.DB.prepare('SELECT * FROM post_schedule_rules WHERE post_id = ?').bind(id).first();
+  return post;
+}
+
+async function checkWindow(env, services, account, start, end) {
+  if (!['main','sub'].includes(account) || !start || !end || Date.parse(end) <= Date.now() ||
+      Date.parse(start) > Date.parse(end) || Date.parse(end) - Date.parse(start) > 365 * 86400000)
+    return { issue: '開始日時と未来の期限を365日以内の範囲で指定してください。' };
+  try {
+    const slot = await services.availableSlot(env, account, start, end);
+    return slot ? { slot } : { issue: '投稿期限までに空き枠がありません。範囲を広げるか、日時指定に変更してください。' };
+  } catch {
+    return { issue: 'Bufferの予定を確認できません。少し待ってから再確認してください。' };
+  }
+}
+
 async function submitCompose(env, services, user, form) {
   const entry = { id: string(form, 'id'), kind: string(form, 'kind'), eventId: string(form, 'event'), account: string(form, 'account'), content: string(form, 'content') };
   const materialId = string(form, 'material');
+  const previousId = string(form, 'previous');
+  if (previousId && materialId) throw new AdminError(400, '申請元を確認してください。');
+  const previous = previousId ? await loadPrevious(env, services, user, previousId) : null;
+  entry.previous = previous;
+  entry.removeImage = string(form, 'remove_image') === '1';
   let material;
   if (materialId) {
     if (!user.manager || !numeric(materialId)) throw new AdminError(403, '素材の編集には広報担当ロールが必要です。');
@@ -154,26 +188,33 @@ async function submitCompose(env, services, user, form) {
     entry.id = material.id;
     entry.material = material;
   }
-  const fail = message => showCompose(env, services, user, entry, message, 400);
+  const fail = message => showCompose(env, services, user, entry,
+    form.get('image')?.size ? message + ' 選択したファイルは再添付してください。' : message, 400);
   if (!numeric(entry.id) || !['main', 'sub'].includes(entry.account)) return fail('投稿先を確認してください。');
   if (entry.kind && !Object.hasOwn(TEMPLATES, entry.kind)) return fail('テンプレートを選び直してください。');
   if (entry.eventId && !await findEvent(env.DB, entry.eventId)) return fail('対象イベントを選び直してください。');
   const mode = string(form, 'schedule_mode');
+  if (previous && !mode) return fail('予約方法を選択してください。');
   let scheduleRule;
   if (mode) {
     const startAt = jstInput(string(form, 'start_at'));
     const endAt = jstInput(string(form, 'end_at'));
     const fixedAt = jstInput(string(form, 'fixed_at'));
     const daysBefore = Number(string(form, 'days_before'));
+    entry.rule = { mode, start_at: startAt, end_at: endAt, fixed_at: fixedAt, days_before: daysBefore };
+    if (mode === 'auto') {
+      const { issue } = await checkWindow(env, services, entry.account, startAt, endAt);
+      if (issue) return fail(issue);
+    }
     if (!['auto', 'fixed', 'countdown'].includes(mode) ||
-        (mode === 'auto' && (!startAt || !endAt || Date.parse(endAt) <= Date.now() || Date.parse(startAt) > Date.parse(endAt) || Date.parse(endAt) - Date.parse(startAt) > 365 * 86400000)) ||
         (mode === 'fixed' && (!fixedAt || Date.parse(fixedAt) <= Date.now())) ||
         (mode === 'countdown' && (!entry.eventId || !Number.isInteger(daysBefore) || daysBefore < 1 || daysBefore > 365))) return fail('予約方法に必要な日時・イベント・日数を確認してください。');
     scheduleRule = { mode, startAt, endAt, fixedAt, daysBefore: mode === 'countdown' ? daysBefore : null };
   }
   const file = form.get('image');
   const hasImage = Boolean(file && typeof file !== 'string' && file.size > 0);
-  const useMaterialImage = !hasImage && material?.has_image && string(form, 'remove_image') !== '1';
+  if (!hasImage && previous?.missing && !entry.removeImage) return fail('前の画像を確認できません。画像を再添付するか、画像を使用しないにチェックしてください。');
+  const useMaterialImage = !hasImage && (material?.has_image || previous?.images.length) && !entry.removeImage;
   const { valid, weightedLength } = twitterText.parseTweet(entry.content);
   if (entry.content.length > 1500 || (entry.content && !valid)) return fail(`本文を確認してください。Xの文字数は ${weightedLength} / 280 です。`);
   if (!entry.content && !hasImage && !useMaterialImage) return fail('本文か画像を入力してください。');
@@ -187,7 +228,8 @@ async function submitCompose(env, services, user, form) {
   }
   if (useMaterialImage) {
     if (!env.BUFFER_ORGANIZATION_ID?.trim()) return fail('画像投稿のBuffer設定を確認してください。');
-    imageFile = await materialImage(env, services, material);
+    try { imageFile = previous ? await services.downloadDiscordImage(previous.images) : await materialImage(env, services, material); }
+    catch { return fail('画像を取得できません。再添付してください。'); }
   }
   if (material) {
     const claimed = await env.DB.prepare("UPDATE materials SET status = 'submitting' WHERE id = ? AND status = 'new' RETURNING id").bind(material.id).first();
@@ -197,9 +239,10 @@ async function submitCompose(env, services, user, form) {
   try {
     result = await services.sendForApproval(env, {
       id: entry.id, author: user.id, account: entry.account, content: entry.content, imageFile, preview: true, v2: true,
-      eventId: entry.eventId || undefined, kind: entry.kind || null, scheduleRule
+      eventId: entry.eventId || undefined, kind: entry.kind || null, scheduleRule, previous
     });
   } catch (error) {
+    if (error instanceof AdminError) throw error;
     console.error('Web submission result unavailable', error.name);
     throw new AdminError(502, '申請結果を確認できませんでした。投稿状況とDiscordの承認チャンネルを確認してください。');
   }
@@ -269,17 +312,40 @@ async function adminPage(request, url, env, services, user, ctx) {
     }
     return render('テンプレート', 'templates', templatesPage(await templates(env.DB), user.manager));
   }
+  const requestRoute = /^\/admin\/requests(?:\/(\d{1,22})\/close)?$/.exec(path);
+  if (postRequest && requestRoute) {
+    if (!user.manager) throw new AdminError(403, '素材募集には広報担当ロールが必要です。');
+    if (requestRoute[1]) {
+      await requestTables(env.DB);
+      await env.DB.prepare('UPDATE material_requests SET closed = 1 WHERE id = ?').bind(requestRoute[1]).run();
+    } else {
+      const form = await readForm(request);
+      const title = string(form, 'title');
+      const deadline = jstInput(string(form, 'deadline'));
+      const nonce = string(form, 'nonce');
+      if (!title || title.length > 500 || !deadline || Date.parse(deadline) <= Date.now() || !numeric(nonce) || nonce.length > 21)
+        throw new AdminError(400, '募集内容と未来の締切を指定してください。');
+      await announce(env, title, deadline, nonce);
+    }
+    return redirectTo('/admin/materials?notice=saved');
+  }
   if (path === '/admin/materials' && !postRequest) {
     if (!user.manager) throw new AdminError(403, '素材の確認には広報担当ロールが必要です。');
     await materialsTable(env.DB);
-    const { results } = await env.DB.prepare("SELECT id, author_id, content, status FROM materials WHERE status IN ('new', 'submitting') ORDER BY created_at DESC LIMIT 100").all();
-    return render('素材を確認', 'materials', materialsPage(results));
+    await requestTables(env.DB);
+    const { results } = await env.DB.prepare(`SELECT m.*, q.title FROM materials m
+      LEFT JOIN material_responses r ON r.material_id = m.id LEFT JOIN material_requests q ON q.id = r.request_id
+      WHERE m.status IN ('new','submitting') ORDER BY m.created_at DESC LIMIT 100`).all();
+    const requests = await env.DB.prepare(`SELECT q.*, COUNT(r.material_id) AS total FROM material_requests q
+      LEFT JOIN material_responses r ON q.id = r.request_id GROUP BY q.id ORDER BY closed, deadline DESC LIMIT 100`).all();
+    return render('素材を確認', 'materials', materialsPage(results, requests.results, newId()));
   }
   const dismissRoute = /^\/admin\/materials\/(\d{1,22})\/dismiss$/.exec(path);
   if (dismissRoute && postRequest) {
     if (!user.manager) throw new AdminError(403, '素材の確認には広報担当ロールが必要です。');
     await materialsTable(env.DB);
-    await env.DB.prepare("UPDATE materials SET status = 'dismissed' WHERE id = ? AND status = 'new'").bind(dismissRoute[1]).run();
+    const dismissed = await env.DB.prepare("UPDATE materials SET status = 'dismissed' WHERE id = ? AND status = 'new' RETURNING id").bind(dismissRoute[1]).first();
+    if (dismissed) await notifyAuthor(env, dismissed.id, '今回は掲載を見送りました。ご協力ありがとうございました。');
     return redirectTo('/admin/materials?notice=saved');
   }
   const imageRoute = /^\/admin\/materials\/(\d{1,22})\/image$/.exec(path);
@@ -291,8 +357,18 @@ async function adminPage(request, url, env, services, user, ctx) {
     const image = await materialImage(env, services, material);
     return new Response(image.bytes, { headers: { 'content-type': image.extension === 'png' ? 'image/png' : 'image/jpeg', 'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff' } });
   }
+  if (path === '/admin/slots' && !postRequest) {
+    const form = url.searchParams;
+    return Response.json(await checkWindow(env, services, string(form,'account'), jstInput(string(form,'start_at')), jstInput(string(form,'end_at'))),
+      { headers: { 'cache-control': 'no-store' } });
+  }
   if (path === '/admin/compose') {
     if (postRequest) return submitCompose(env, services, user, await readForm(request));
+    if (url.searchParams.has('previous')) {
+      const previous = await loadPrevious(env, services, user, url.searchParams.get('previous'));
+      return showCompose(env, services, user, { previous, account: previous.account, content: previous.content,
+        rule: previous.rule, eventId: previous.event_id ?? '', kind: previous.template_kind ?? '' });
+    }
     const materialId = url.searchParams.get('material');
     if (materialId) {
       if (!user.manager || !numeric(materialId)) throw new AdminError(403, '素材の編集には広報担当ロールが必要です。');
@@ -344,14 +420,16 @@ async function adminPage(request, url, env, services, user, ctx) {
     const link = await env.DB.prepare('SELECT event_id FROM post_event_links WHERE post_id = ?').bind(id).first();
     const eventId = link?.event_id ?? '';
     const showEvents = post.account === 'main' && (eventId || countdownDays(post.content));
-    await env.DB.prepare('CREATE TABLE IF NOT EXISTS post_schedule_rules (post_id TEXT PRIMARY KEY REFERENCES posts(id) ON DELETE CASCADE, mode TEXT NOT NULL, start_at TEXT, end_at TEXT, fixed_at TEXT, days_before INTEGER)').run();
+    await services.scheduleRulesTable(env.DB);
+    await revisionTable(env.DB);
+    const revision = await env.DB.prepare('SELECT previous_id, post_id FROM post_revisions WHERE previous_id = ? OR post_id = ?').bind(id,id).all();
     const [live, review, events, scheduleRule] = await Promise.all([
       withLiveStatus(env, post), services.webReview(env, id).catch(() => null),
       showEvents && post.status === 'pending' && user.approver ? eventOptions(env.DB, services, eventId) : [],
       env.DB.prepare('SELECT mode, start_at, end_at, fixed_at, days_before FROM post_schedule_rules WHERE post_id = ?').bind(id).first()
     ]);
     const discordUrl = review ? `https://discord.com/channels/${env.DISCORD_GUILD_ID}/${review.channelId}/${review.message.id}` : null;
-    return render('投稿申請', 'posts', postDetail({ post: live, review, user, events, eventId, discordUrl, scheduleRule }));
+    return render('投稿申請', 'posts', postDetail({ revisions: revision.results, post: live, review, user, events, eventId, discordUrl, scheduleRule }));
   }
   throw new AdminError(404, 'ページが見つかりません。');
 }

@@ -34,7 +34,7 @@ test('WebでDiscordログインし、現在のロールでイベントと共通�
   const { db, target } = adminDatabase(t);
   const origin = 'https://pr.example.org';
   const env = {
-    ADMIN_ORIGIN: origin, DISCORD_APPLICATION_ID: '1111', DISCORD_CLIENT_SECRET: 'test-secret',
+    ADMIN_ORIGIN: origin, DISCORD_APPLICATION_ID: '1111', DISCORD_INTAKE_CHANNEL_ID: '100', DISCORD_CLIENT_SECRET: 'test-secret',
     DISCORD_GUILD_ID: '123', DISCORD_APPROVER_ROLE_ID: '77', DISCORD_BOT_TOKEN: 'mock-bot',
     DISCORD_APPROVAL_CHANNEL_ID: '2222', BUFFER_API_KEY: 'mock-key', BUFFER_MAIN_CHANNEL_ID: 'main-channel',
     BUFFER_ORGANIZATION_ID: 'mock-org', DB: target
@@ -46,6 +46,9 @@ test('WebでDiscordログインし、現在のロールでイベントと共通�
   let queued;
   let bufferCalls = 0;
   let tokenCalls = 0;
+  const notices = [];
+  let busy = true;
+  let refuseCard = false;
   let incompleteSchedule = false;
   let reviewReadStatus = 200;
   let rateLimited = false;
@@ -65,7 +68,12 @@ test('WebでDiscordログインし、現在のロールでイベントと共通�
       return rateLimited ? Response.json({ retry_after: 12.2 }, { status: 429 }) : Response.json({ roles, user: { id: '789' } });
     }
     if (url === 'https://discord.com/api/v10/channels/100/messages/301') return Response.json({ author: { id: '999' }, attachments: [{ id: '302', url: attachmentUrl }] });
+    if (url === 'https://discord.com/api/v10/channels/100/messages') {
+      notices.push(JSON.parse(options.body));
+      return Response.json({ id: '899' });
+    }
     if (url === 'https://discord.com/api/v10/channels/2222/messages') {
+      if (refuseCard) return new Response(null, { status: 403 });
       const payload = typeof options.body === 'string' ? JSON.parse(options.body) : JSON.parse(options.body.get('payload_json'));
       if (typeof options.body !== 'string') assert.equal(options.body.get('files[0]').name, 'post.jpg');
       review = { ...payload, id: '4500', attachments: [{ url: attachmentUrl, filename: 'post.jpg' }] };
@@ -80,7 +88,7 @@ test('WebでDiscordログインし、現在のロールでイベントと共通�
     if (url === 'https://uploads.buffer.com/uploads') return Response.json({ type: 'image', status: 'ready', id: 'asset-1' }, { status: 201 });
     if (url === 'https://api.buffer.com') {
       const request = JSON.parse(options.body);
-      if (request.query.includes('SchedulePosts')) return Response.json({ data: { posts: { edges: [{ node: { dueAt: '2036-01-01T03:00:00Z' } }], pageInfo: { hasNextPage: incompleteSchedule } } } });
+      if (request.query.includes('SchedulePosts')) return Response.json({ data: { posts: { edges: busy ? [{ node: { dueAt: '2036-01-01T03:00:00Z' } }] : [], pageInfo: { hasNextPage: incompleteSchedule } } } });
       if (request.variables.input) {
         bufferCalls++;
         queued = request.variables.input;
@@ -160,6 +168,12 @@ test('WebでDiscordログインし、現在のロールでイベントと共通�
   assert.equal((await call('/admin/materials')).status, 403);
   assert.equal((await call('/admin/materials/301/image')).status, 403);
   roles = ['77'];
+  const request = { title: 'ポスター募集', deadline: '2036-01-03T12:00', nonce: '12345' };
+  assert.equal((await call('/admin/requests', form(request))).status, 303);
+  assert.match(notices[0].content, /ポスター募集/);
+  assert.match(await (await call('/admin/materials')).text(), /募集中/);
+  assert.equal((await call('/admin/requests/899/close', form({}))).status, 303);
+  assert.match(await (await call('/admin/materials')).text(), /締切済み/);
   assert.equal((await call('/admin/materials/0/dismiss', form({}))).status, 303);
   assert.match(await (await call('/admin/materials')).text(), /素材の本文/);
   assert.equal((await call('/admin/materials/301/image')).status, 200);
@@ -181,6 +195,9 @@ test('WebでDiscordログインし、現在のロールでイベントと共通�
   assert.equal((await call('/admin/posts/301', form({ decision: 'approve', event: eventId }))).status, 303);
   assert.equal(queued.dueAt, '2036-01-01T06:00:00.000Z');
   assert.equal(queued.text, '添削した本文');
+  assert.match(notices.at(-1).content, /採用/);
+  assert.equal(notices.at(-1).message_reference.message_id, '301');
+  assert.equal((await call('/admin/compose?previous=301')).status, 409);
   const countdownForm = new FormData();
   Object.entries({ id: '304', account: 'main', content: '開催をお知らせします', event: eventId,
     schedule_mode: 'countdown', days_before: '2' }).forEach(([key, value]) => countdownForm.set(key, value));
@@ -199,8 +216,17 @@ test('WebでDiscordログインし、現在のロールでイベントと共通�
 
   // An interval that contains only the already occupied noon slot cannot be booked.
   incompleteSchedule = false;
+  const window = { account: 'main', schedule_mode: 'auto', start_at: '2036-01-01T12:00', end_at: '2036-01-01T13:00' };
+  assert.match((await (await call('/admin/slots?' + new URLSearchParams(window))).json()).issue, /空き枠/);
+  const blocked = await call('/admin/compose', form({ ...window, id: '306', content: '空き枠なし' }));
+  assert.equal(blocked.status, 400);
+  assert.match(await blocked.text(), /空き枠がありません/);
+  assert.equal(db.prepare("SELECT id FROM posts WHERE id = '306'").get(), undefined);
+  busy = false;
+  assert.equal((await (await call('/admin/slots?' + new URLSearchParams(window))).json()).slot, '2036-01-01T03:00:00.000Z');
   assert.equal((await call('/admin/compose', form({ id: '306', account: 'main', content: '空き枠なし',
     schedule_mode: 'auto', start_at: '2036-01-01T12:00', end_at: '2036-01-01T13:00' }))).status, 303);
+  busy = true;
   assert.equal((await call('/admin/posts/306', form({ decision: 'approve' }))).status, 303);
   assert.match(await (await call('/admin/posts/306')).text(), /投稿期限までに空き枠がありません/);
   assert.equal(bufferCalls, before);
@@ -215,6 +241,48 @@ test('WebでDiscordログインし、現在のロールでイベントと共通�
   assert.equal((await call('/admin/posts/301', form({ decision: 'reject' }))).status, 303);
   assert.equal(db.prepare('SELECT status FROM posts WHERE id = ?').get('301').status, 'queued');
   assert.equal(bufferCalls, before);
+
+  reviewReadStatus = 200;
+  db.exec("INSERT INTO materials (id, author_id, channel_id, account, content) VALUES ('310','999','100','main','見送り')");
+  await call('/admin/materials/310/dismiss', form({}));
+  assert.match(notices.at(-1).content, /見送り/);
+  const count = notices.length;
+  await call('/admin/materials/310/dismiss', form({}));
+  assert.equal(notices.length, count);
+  const draft = await (await call('/admin/compose?previous=306')).text();
+  assert.match(draft, /修正して再申請/);
+  assert.match(draft, /2036-01-01T13:00/);
+  assert.match(draft, /post.jpg/);
+  const revised = { id: '307', previous: '306', account: 'main', content: '修正した原稿', schedule_mode: 'fixed', fixed_at: '2036-01-02T17:15' };
+  refuseCard = true;
+  assert.equal((await call('/admin/compose', form(revised))).status, 400);
+  assert.equal(db.prepare("SELECT status FROM posts WHERE id = '306'").get().status, 'rejected');
+  refuseCard = false;
+  assert.equal((await call('/admin/compose', form(revised))).status, 303);
+  assert.equal((await call('/admin/compose', form({ ...revised, id: '308' }))).status, 409);
+  assert.match(await (await call('/admin/posts/306')).text(), /修正後の申請/);
+  assert.equal((await call('/admin/posts/306', form({ decision: 'approve' }))).status, 303);
+  assert.equal(bufferCalls, before);
+  assert.equal((await call('/admin/posts/307', form({ decision: 'approve' }))).status, 303);
+  assert.equal(queued.text, '修正した原稿');
+  assert.equal(queued.dueAt, '2036-01-02T08:15:00.000Z');
+  assert.equal(bufferCalls, before + 1);
+
+  db.exec("INSERT INTO materials (id, author_id, channel_id, account, content, status) VALUES ('320','999','100','main','素材','submitted')");
+  db.exec("INSERT INTO posts(id,account,content,status,error,author_id) VALUES ('320','main','旧案','pending','空き枠なし','789')");
+  roles = [];
+  assert.equal((await call('/admin/compose', form({ ...revised, previous: '320', id: '321' }))).status, 403);
+  roles = ['77'];
+  reviewReadStatus = 404;
+  db.exec("INSERT INTO post_discord_cards VALUES ('320','2222','4500')");
+  const retry = { ...revised, previous: '320', id: '321' };
+  assert.equal((await call('/admin/compose', form(retry))).status, 400);
+  assert.equal((await call('/admin/compose', form({ ...retry, remove_image: '1' }))).status, 303);
+  assert.equal(db.prepare("SELECT status FROM posts WHERE id='320'").get().status, 'superseded');
+  await call('/admin/posts/321', form({ decision: 'reject', reason: '内部の理由' }));
+  assert.equal(notices.at(-1).message_reference.message_id, '320');
+  assert.match(notices.at(-1).content, /差し戻され/);
+  assert.doesNotMatch(notices.at(-1).content, /内部の理由/);
 
   rateLimited = true;
   const limited = await call('/admin/events/new', form(fields));

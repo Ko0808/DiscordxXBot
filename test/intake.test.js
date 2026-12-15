@@ -11,7 +11,7 @@ test('メンションした本人の素材だけを広報の確認待ちに保�
   t.after(() => database.close());
   database.exec(readFileSync(new URL('../worker/schema.sql', import.meta.url), 'utf8'));
   database.prepare('INSERT INTO events (id, name, event_date, created_by) VALUES (?, ?, ?, ?)').run('430', '試食会', '2035-12-20', '789');
-  const db = { prepare: sql => {
+  const db = { batch: statements => Promise.all(statements.map(statement => statement.all())), prepare: sql => {
     const statement = database.prepare(sql);
     const bound = (...args) => ({
       run: async () => statement.run(...args),
@@ -31,10 +31,11 @@ test('メンションした本人の素材だけを広報の確認待ちに保�
   const png = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10]);
   const calls = { review: [], buffer: [] };
   let contentType = 'image/x-png';
+  let replyTo;
   let actualBytes = png;
   const mockedFetch = t.mock.method(globalThis, 'fetch', async (url, options) => {
     if (url === 'https://discord.com/api/v10/channels/100/messages/300') return Response.json({
-      id: '300', author: { id: '789' }, content: '<@456> 試食会まであと3日！',
+      id: '300', message_reference: replyTo ? { message_id: replyTo } : undefined, author: { id: '789' }, content: '<@456> 試食会まであと3日！',
       attachments: [{ id: '303', url: image, filename: 'photo.png', size: png.length, content_type: contentType }]
     });
     if (url === image) return new Response(actualBytes);
@@ -81,11 +82,18 @@ test('メンションした本人の素材だけを広報の確認待ちに保�
   assert.equal(database.prepare('SELECT COUNT(*) AS n FROM materials').get().n, 0);
   actualBytes = png;
 
+  replyTo = '555';
+  database.exec("INSERT INTO material_requests VALUES ('555','写真募集','2036-12-01T00:00:00Z',1)");
+  await interact(picker);
+  assert.match(calls.reply.content, /締め切りました/);
+  assert.equal(database.prepare('SELECT COUNT(*) AS n FROM materials').get().n, 0);
+  database.exec("UPDATE material_requests SET closed=0");
   assert.deepEqual(await interact(picker), { type: 5, data: { flags: 64 } });
   await interact({ ...picker, id: '401', data: { custom_id: sub.custom_id } });
   assert.equal(calls.review.length, 0);
   assert.equal(calls.buffer.length, 0);
   const saved = database.prepare('SELECT * FROM materials WHERE id = ?').get('300');
+  assert.equal(database.prepare("SELECT request_id FROM material_responses WHERE material_id='300'").get().request_id, '555');
   assert.equal(saved.status, 'new');
   assert.equal(saved.account, 'main');
   assert.equal(saved.attachment_id, '303');

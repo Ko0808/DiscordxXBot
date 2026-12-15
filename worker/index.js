@@ -7,7 +7,7 @@ import { COMPONENTS_V2, adminLink, card, discordAccount, panelHome, panelLaunche
 import { bufferQuery, channelPosts, countdownDate, countdownDays, displayTime, eventDateFromInput, publicationPlan } from './scheduling.js';
 import { selectAvailableSlot } from './slot-planner.js';
 import { handleAdmin } from './admin.js';
-import { saveMaterial } from './materials.js';
+import { saveMaterial, notifyAuthor } from './materials.js';
 import { AdminError, adminOrigin } from './admin-auth.js';
 
 const X_POST_LIMIT = 280;
@@ -248,7 +248,7 @@ async function showPostStatuses(interaction, env) {
     FROM posts WHERE (? = 1 OR author_id = ?) ORDER BY created_at DESC, id DESC LIMIT 8`)
     .bind(all ? 1 : 0, interaction.member.user.id).all();
   const rows = await Promise.all(posts.results.map(async post => {
-    let status = ({ pending: post.error ? '要対応' : '承認待ち', processing: '予約処理中', rejected: '差し戻し・終了', unknown: '要対応' })[post.status] ?? 'Bufferに登録済み';
+    let status = ({ pending: post.error ? '要対応' : '承認待ち', processing: '予約処理中', superseded: '修正済み', rejected: '差し戻し', unknown: '要対応' })[post.status] ?? 'Bufferに登録済み';
     if (post.status === 'queued' && post.buffer_id && env.BUFFER_API_KEY?.trim()) {
       try {
         const { post: remote } = await bufferQuery(env, 'query PostStatus($id: PostId!) { post(input: { id: $id }) { status dueAt sentAt } }', { id: post.buffer_id });
@@ -475,7 +475,8 @@ async function submitMention(interaction, env, { account, sourceId, author }) {
         return finish(error.message);
       }
     }
-    const saved = await saveMaterial(env.DB, { id: sourceId, author, channel: interaction.channel_id, account, content, attachmentId: attachments[0]?.id });
+    const saved = await saveMaterial(env.DB, { id: sourceId, replyTo: message.message_reference?.message_id, author, channel: interaction.channel_id, account, content, attachmentId: attachments[0]?.id });
+    if (saved?.closed) return finish("この募集は締め切りました。自主提出は返信せず新しいメンションで送ってください。");
     if (!saved) return finish('この素材はすでに受付済みです。');
     await finish('素材を受け付けました。広報担当者が内容を確認します。');
     await fetch(`https://discord.com/api/v10/channels/${interaction.channel_id}/messages/${interaction.message.id}`, {
@@ -489,26 +490,30 @@ async function submitMention(interaction, env, { account, sourceId, author }) {
   }
 }
 
-async function sendForApproval(env, { id, author, account, content, imageUrl, imageFile, preview = false, v2 = false, eventId, kind, scheduleRule }) {
+async function sendForApproval(env, { id, author, account, content, imageUrl, imageFile, preview = false, v2 = false, eventId, kind, scheduleRule, previous }) {
   const countdown = v2 ? await resolveCountdown(env, { id, account, content }, eventId) : null;
-  const insert = env.DB.prepare('INSERT INTO posts (id, account, content, status, author_id) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING RETURNING id');
-  const post = insert.bind(id, account, content, 'pending', author);
-  let saved;
-  if (eventId) {
-    await eventLinksTable(env.DB);
-    const [result] = await env.DB.batch([
-      post, env.DB.prepare('INSERT INTO post_event_links (post_id, event_id, template_kind) SELECT ?, ?, ? WHERE changes() = 1').bind(id, eventId, kind)
-    ]);
-    saved = result.results?.[0];
-  } else {
-    saved = await post.first();
-  }
+  const db = env.DB;
+  if (eventId) await eventLinksTable(db);
+  if (scheduleRule) await scheduleRulesTable(db);
+  // Each dependent insert runs only when its predecessor inserted a row.
+  const statements = [previous
+    ? db.prepare(`INSERT INTO posts (id, account, content, status, author_id)
+        SELECT ?, ?, ?, 'pending', ? FROM posts WHERE id = ? AND status = ? AND buffer_id IS NULL
+        AND (status = 'rejected' OR (status = 'pending' AND error IS NOT NULL))
+        AND NOT EXISTS (SELECT 1 FROM post_revisions WHERE previous_id = posts.id)
+        ON CONFLICT(id) DO NOTHING RETURNING id`).bind(id, account, content, author, previous.id, previous.status)
+    : db.prepare('INSERT INTO posts (id, account, content, status, author_id) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING RETURNING id')
+      .bind(id, account, content, 'pending', author)];
+  if (eventId) statements.push(db.prepare('INSERT INTO post_event_links (post_id, event_id, template_kind) SELECT ?, ?, ? WHERE changes() = 1').bind(id, eventId, kind));
+  if (scheduleRule) statements.push(db.prepare(`INSERT INTO post_schedule_rules (post_id, mode, start_at, end_at, fixed_at, days_before)
+    SELECT ?, ?, ?, ?, ?, ? WHERE changes() = 1`).bind(id, scheduleRule.mode, scheduleRule.startAt, scheduleRule.endAt, scheduleRule.fixedAt, scheduleRule.daysBefore));
+  if (previous) statements.push(
+    db.prepare('INSERT INTO post_revisions SELECT ?, ?, ?, ? WHERE changes() = 1').bind(previous.id, id, previous.root_id, previous.status),
+    db.prepare("UPDATE posts SET status = 'superseded' WHERE id = ? AND changes() = 1").bind(previous.id)
+  );
+  const saved = statements.length === 1 ? await statements[0].first() : (await db.batch(statements))[0].results[0];
+  if (!saved && previous) throw new AdminError(409, '申請の状態が変わりました。投稿状況を確認してください。');
   if (!saved) return { duplicate: true };
-  if (scheduleRule) {
-    await scheduleRulesTable(env.DB);
-    await env.DB.prepare('INSERT INTO post_schedule_rules (post_id, mode, start_at, end_at, fixed_at, days_before) VALUES (?, ?, ?, ?, ?, ?)')
-      .bind(id, scheduleRule.mode, scheduleRule.startAt, scheduleRule.endAt, scheduleRule.fixedAt, scheduleRule.daysBefore).run();
-  }
 
   const filename = imageFile && `post.${imageFile.extension}`;
   const embedUrl = filename ? `attachment://${filename}` : imageUrl;
@@ -549,12 +554,18 @@ async function sendForApproval(env, { id, author, account, content, imageUrl, im
       await env.DB.prepare('INSERT INTO post_discord_cards (post_id, channel_id, message_id) VALUES (?, ?, ?) ON CONFLICT(post_id) DO NOTHING')
         .bind(id, env.DISCORD_APPROVAL_CHANNEL_ID.trim(), message.id).run();
     }
+    if (previous?.status === 'pending' && previous.review) {
+      await editDecisionMessage(previous.review, '修正して再申請しました', previous.content, [], previous.review.edit)
+        .catch(error => console.warn('Previous card update failed', previous.id, error.name));
+    }
     return {};
   }
   // A server error can arrive after Discord accepted the request.
   if (approval.status >= 500) throw new Error(`Discord approval HTTP ${approval.status}`);
   if (preview) {
-    await env.DB.prepare("DELETE FROM posts WHERE id = ? AND status = 'pending'").bind(id).run();
+    const remove = db.prepare("DELETE FROM posts WHERE id = ? AND status = 'pending'").bind(id);
+    if (previous) await db.batch([remove, db.prepare("UPDATE posts SET status = ? WHERE id = ? AND status = 'superseded' AND changes() = 1").bind(previous.status, previous.id)]);
+    else await remove.run();
   } else {
     await env.DB.prepare("UPDATE posts SET status = 'rejected', error = ? WHERE id = ? AND status = 'pending'").bind(`discord_approval_http_${approval.status}`, id).run();
   }
@@ -629,6 +640,7 @@ async function rejectPendingPost(env, id, reason) {
   const post = await env.DB.prepare(`UPDATE posts SET status = 'rejected', error = ?
     WHERE id = ? AND status = 'pending' AND buffer_id IS NULL RETURNING content`)
     .bind(reason ? `review:${reason}` : null, id).first();
+  if (post) await notifyAuthor(env, id, '投稿案が差し戻されました。広報で再検討します。');
   return post?.content;
 }
 
@@ -678,6 +690,19 @@ function editDecisionMessage(interaction, heading, content, controls = [], edit 
   if (interaction.message?.flags & COMPONENTS_V2) return edit(card(heading, content, { controls }));
   return edit({ content: `${heading}\n\n${content}`, components: controls });
 }
+async function availableSlot(env, account, earliest, latest) {
+  const channel = account === 'main' ? env.BUFFER_MAIN_CHANNEL_ID : env.BUFFER_SUB_CHANNEL_ID;
+  if (!env.BUFFER_ORGANIZATION_ID?.trim() || !channel?.trim()) throw new Error('Missing Buffer configuration');
+  await bookingSlotsTable(env.DB);
+  const [remote, local] = await Promise.all([
+    channelPosts(env, channel.trim(), false, AbortSignal.timeout(5500)),
+    env.DB.prepare('SELECT due_at FROM post_booking_slots WHERE account = ? AND due_at >= ?')
+      .bind(account, new Date(Date.now() - 3600000).toISOString()).all()
+  ]);
+  return selectAvailableSlot({ now: Date.now(), earliest, latest,
+    occupied: [...remote.map(item => item.dueAt), ...local.results.map(item => item.due_at)] });
+}
+
 async function processApproval(interaction, post, env, imageUrls, edit) {
   const channel = post.account === 'main' ? env.BUFFER_MAIN_CHANNEL_ID : env.BUFFER_SUB_CHANNEL_ID;
   if (!env.BUFFER_API_KEY?.trim() || !channel?.trim()) {
@@ -712,13 +737,7 @@ async function processApproval(interaction, post, env, imageUrls, edit) {
         plan = Date.parse(dueAt) > Date.now() ? { dueAt, reason: '開催日から逆算・18時' } : { issue: '逆算した日時が過ぎています。' };
       }
     } else if (rule.mode === 'auto') {
-      if (!env.BUFFER_ORGANIZATION_ID?.trim()) throw new Error('Missing Buffer organization');
-      const [remote, local] = await Promise.all([
-        channelPosts(env, channel.trim(), false, AbortSignal.timeout(5500)),
-        (async () => { await bookingSlotsTable(env.DB); return env.DB.prepare('SELECT due_at FROM post_booking_slots WHERE account = ? AND post_id <> ?').bind(post.account, post.id).all(); })()
-      ]);
-      const dueAt = selectAvailableSlot({ now: Date.now(), earliest: rule.start_at, latest: rule.end_at,
-        occupied: [...remote.map(item => item.dueAt), ...local.results.map(item => item.due_at)] });
+      const dueAt = await availableSlot(env, post.account, rule.start_at, rule.end_at);
       plan = dueAt ? { dueAt, reason: '既存投稿との間隔を確保' } : { issue: '投稿期限までに空き枠がありません。' };
     } else plan = { issue: '予約方法を確認してください。' };
   } catch (error) {
@@ -776,6 +795,7 @@ async function processApproval(interaction, post, env, imageUrls, edit) {
     await editDecisionMessage(interaction, '⚠️ Bufferへの登録結果を確認できません。Buffer側を確認してください。', post.content, [], edit);
     return;
   }
+  await notifyAuthor(env, post.id, '採用し、投稿予約に登録しました。');
   const dueAt = scheduled.dueAt ?? plan.dueAt;
   const detail = dueAt && Number.isFinite(Date.parse(dueAt)) ? `${displayTime(dueAt)} JST（${plan.reason}）\n\n${post.content}` : post.content;
   await editDecisionMessage(interaction, `✅ Bufferのキューに登録しました（${discordAccount(post.account)}）。`, detail, [], edit);
@@ -843,7 +863,7 @@ async function webDecision(env, { id, status, reason, eventId }, ctx) {
 export default { async fetch(request, env, ctx) {
   const path = new URL(request.url).pathname;
   if (path === '/admin' || path.startsWith('/admin/')) {
-    return handleAdmin(request, env, { sendForApproval, webReview, webDecision, eventsTable, eventLinksTable, imageFileFromBytes, downloadDiscordImage, discordImageUrl }, ctx);
+    return handleAdmin(request, env, { availableSlot, scheduleRulesTable, sendForApproval, webReview, webDecision, eventsTable, eventLinksTable, imageFileFromBytes, downloadDiscordImage, discordImageUrl }, ctx);
   }
   if (request.method !== 'POST' || path !== '/interactions') return new Response('Not found', { status: 404 });
   const raw = await request.arrayBuffer();

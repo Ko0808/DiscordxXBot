@@ -1,12 +1,12 @@
 # Discord → Buffer → X の接続準備
 
-投稿受付チャンネルで本文と画像に `@xXbot` を添えて送信します。公開に必要な許可を確認した投稿者本人がBotの返信の「メイン」か「サブ」を押すと、素材として受け付けます。広報担当者がWebの「素材を確認」で本文や画像を整えて承認に送り、承認担当者が確認するとBufferへ予約します。
+投稿受付チャンネルで本文と画像に `@xXbot` を添えて送信します。公開に必要な許可を確認した投稿者本人がBotの返信の「素材を送る」を押すと、素材として受け付けます。広報担当者がWebの「素材を確認」で本文や画像を整えて承認に送り、承認担当者が確認するとBufferへ予約します。
 
 ## 外部サービスで必要なもの
 
 1. CloudflareアカウントとWorkers・D1の利用設定。
 2. Discord Developer Portalでアプリを作成し、対象サーバーにアプリを追加。Application ID、Public Key、Bot Tokenを取得します。サーバーIDと、承認担当者に付与するロールのIDも必要です。
-3. BufferにXアカウントを接続し、APIキーを作成します。メインとサブそれぞれのBuffer channel IDと、各アカウントのキューの投稿時刻設定が必要です。まず片方だけでも試せます。
+3. BufferにXアカウントを接続し、APIキーを作成します。メインアカウントのBuffer channel IDとキューの投稿時刻設定が必要です。
 
 **Bot TokenやBuffer APIキーはチャットに貼らないでください。** ローカルの環境変数やCloudflareのSecretsに設定します。
 
@@ -14,7 +14,7 @@
 
 Wranglerを用意しCloudflareにログインした後、`npx wrangler d1 create discord-x-bot` を実行し、表示されたIDを `wrangler.toml` の `database_id` に入れます。その後 `npx wrangler d1 execute discord-x-bot --remote --file=worker/schema.sql` を実行します。
 
-WorkerのSecretsとして `DISCORD_PUBLIC_KEY`, `DISCORD_GUILD_ID`, `DISCORD_APPROVER_ROLE_ID`, `BUFFER_API_KEY`, `BUFFER_MAIN_CHANNEL_ID`, `BUFFER_SUB_CHANNEL_ID` を設定します（`npx wrangler secret put 名前`）。未使用の投稿先のChannel IDは省略できます。デプロイ後、DiscordアプリのInteractions Endpoint URLに `https://<workerのURL>/interactions` を設定します。
+WorkerのSecretsとして `DISCORD_PUBLIC_KEY`, `DISCORD_GUILD_ID`, `DISCORD_APPROVER_ROLE_ID`, `BUFFER_API_KEY`, `BUFFER_MAIN_CHANNEL_ID` を設定します（`npx wrangler secret put 名前`）。デプロイ後、DiscordアプリのInteractions Endpoint URLに `https://<workerのURL>/interactions` を設定します。
 
 直近の投稿を取得するため、Workerに `DISCORD_BOT_TOKEN` をSecretとして登録し、`DISCORD_APPROVAL_CHANNEL_ID` に承認担当者用チャンネルのIDを設定します。Discord Developer PortalのBot設定でMessage Content Intentを有効にします。Botに投稿元チャンネルの「チャンネルを見る」「メッセージ履歴を読む」と、承認チャンネルの「チャンネルを見る」「メッセージを送信」「リンクを埋め込む」を許可します。Bot TokenをチャットやGitに貼らないでください。
 
@@ -24,7 +24,7 @@ WorkerのSecretsとして `DISCORD_PUBLIC_KEY`, `DISCORD_GUILD_ID`, `DISCORD_APP
 2. 常時稼働するNode.js 22.13以上の環境でこのリポジトリを開きます。環境変数に `DISCORD_BOT_TOKEN`、`DISCORD_GUILD_ID`、`DISCORD_INTAKE_CHANNEL_ID` を設定します。Workerと同じDiscordアプリ、サーバー、受付チャンネルを指定します。ローカルで試す場合はGit管理外の `.env` でも設定できます。
 3. `npm ci` の後に `npm run gateway` を実行します。`Discord mention receiver ready` が出たら受付を開始しています。本番で使う場合はこのプロセスを常時稼働させ、停止後に再起動できるようにします。
 
-メンション受信はDiscord Gateway、投稿先ボタンの処理はWorkerのInteractions Endpointを使います。`/投稿申請` は従来どおり直接承認に送る別経路であり、素材一覧には入りません。
+メンション受信はDiscord Gateway、素材送信ボタンの処理はWorkerのInteractions Endpointを使います。`/投稿申請` は従来どおり直接承認に送る別経路であり、素材一覧には入りません。
 
 PowerShellで `powershell -ExecutionPolicy Bypass -File .\scripts\register-command.ps1` を実行し、Application ID、サーバーID、Bot Tokenを入力します。トークンの入力は画面に表示されません。このスクリプトはコマンドを個別に登録・更新します。
 
@@ -58,7 +58,7 @@ Web管理画面の「イベント計画」は月別カレンダーから開催�
 
 「素材を確認」は広報管理ロールのみ利用できます。素材から投稿案を作るときは、元画像を使用、差し替え、または除外できます。送信結果が不明になった素材は「送信結果を要確認」と表示し、自動で再送しません。Discordの承認チャンネルと投稿状況を確認してください。
 
-「素材を募集する」で内容と締切を指定すると、素材受付チャンネルに募集が届きます。メンバーはその募集に返信し、本文にも明示的に `@xXbot` を入れて送信してから投稿先を選びます。募集ごとの提出数と締切をWebで確認でき、早めに締め切ることもできます。募集への返信以外の投稿は自主提出として扱います。
+「素材を募集する」で内容と締切を指定すると、素材受付チャンネルに募集が届きます。メンバーはその募集に返信し、本文にも明示的に `@xXbot` を入れて送信してから「素材を送る」を押します。募集ごとの提出数と締切をWebで確認でき、早めに締め切ることもできます。募集への返信以外の投稿は自主提出として扱います。
 
 素材の見送り、承認担当による差し戻し、Bufferへの登録成功時には、元の受付チャンネルで提出者にメンション付きで結果を伝えます。差し戻し理由は通知に含めません。通知に失敗しても処理は取り消さず、Workerのログに記録します。
 
@@ -71,8 +71,8 @@ Webで作成する投稿は、日時指定、イベント日からの逆算（18
 以下は従来のDiscord直接申請など、予約方法を指定していない投稿の動作です。
 
 - メインの本文に「開催3日前！」や「あと3日！」といった表記があれば、登録された開催日から投稿日を逆算します。テンプレートから選択したイベントや、本文から一意に一致するイベントを使います。対象を特定できないときは承認担当者がカードで選びます。予定時刻が過ぎていれば「要対応」として表示します。実績が少ないときの時刻は日本時間18時です。
-- それ以外のメイン投稿とサブ投稿は、実績が少ない間はBufferの次の空き枠に入ります。インプレッションで判断する場合は、WorkerにGeminiの個人用APIキーを `GEMINI_API_KEY` Secretとして、利用する構造化出力対応モデル名を `GEMINI_MODEL` として登録します。Bufferの個人APIキーで過去投稿のインプレッションを取得できることも確認します。
-- 初期設定では、公開後3日以上が経過した投稿のうち、インプレッションが取得できる投稿がアカウントごとに8件以上になったらAI判断を使います。メインは本文と実績、サブは曜日・時刻とインプレッションだけをGeminiに渡します。候補は日本時間12時、15時、18時、21時で、カウントダウンは逆算した日に限定します。
+- それ以外の投稿は、実績が少ない間はBufferの次の空き枠に入ります。インプレッションで判断する場合は、WorkerにGeminiの個人用APIキーを `GEMINI_API_KEY` Secretとして、利用する構造化出力対応モデル名を `GEMINI_MODEL` として登録します。Bufferの個人APIキーで過去投稿のインプレッションを取得できることも確認します。
+- 初期設定では、公開後3日以上が経過した投稿のうち、インプレッションが取得できる投稿が8件以上になったらAI判断を使います。本文と公開実績をGeminiに渡します。候補は日本時間12時、15時、18時、21時で、カウントダウンは逆算した日に限定します。
 
 ## 現在の制限
 

@@ -80,9 +80,7 @@ async function chooseSlot(post, env, slots, history, signal) {
   const candidates = slots.map((date, slot) => ({
     slot, jst: displayTime(date), weekday: new Date(Date.parse(date) + JST).getUTCDay()
   }));
-  const data = post.account === 'main'
-    ? { content: post.content, history, candidates }
-    : { history: history.map(({ weekday, hour, impressions }) => ({ weekday, hour, impressions })), candidates };
+  const data = { content: post.content, history, candidates };
   const answer = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(env.GEMINI_MODEL.trim())}:generateContent`, {
     method: 'POST', redirect: 'manual', signal,
     headers: { 'content-type': 'application/json', 'x-goog-api-key': env.GEMINI_API_KEY.trim() },
@@ -104,7 +102,7 @@ async function chooseSlot(post, env, slots, history, signal) {
 
 export async function publicationPlan(post, env, countdown, now = Date.now()) {
   let fallback = { reason: 'Bufferの空き枠' };
-  const channel = (post.account === 'main' ? env.BUFFER_MAIN_CHANNEL_ID : env.BUFFER_SUB_CHANNEL_ID).trim();
+  const channel = env.BUFFER_MAIN_CHANNEL_ID.trim();
   if (countdown?.days === -1) return { issue: '本文から「開催の何日前か」を一つに絞れませんでした。' };
   if (countdown?.days && !countdown.date) return { issue: 'イベントを指定してから承認してください。' };
   if (countdown?.days && countdown.date) {

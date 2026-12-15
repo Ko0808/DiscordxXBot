@@ -35,17 +35,17 @@ async function body(req) {
   return JSON.parse(value);
 }
 function validate(input) {
-  if (!['main', 'sub'].includes(input.account)) throw new Error('アカウントを選択してください');
+  if (input.account !== undefined && input.account !== 'main') throw new Error('指定されたアカウントは利用できません');
   if (typeof input.content !== 'string' || !input.content.trim() || input.content.length > 5000) throw new Error('本文を入力してください（5000文字以内）');
   if (input.scheduledAt && (!Number.isFinite(Date.parse(input.scheduledAt)) || !/(Z|[+-]\d\d:\d\d)$/.test(input.scheduledAt))) throw new Error('日時が正しくありません');
 }
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://localhost');
-    if (url.pathname === '/api/posts' && req.method === 'GET') return json(res, 200, await readPosts());
+    if (url.pathname === '/api/posts' && req.method === 'GET') return json(res, 200, (await readPosts()).filter(post => post.account === 'main'));
     if (url.pathname === '/api/posts' && req.method === 'POST') {
       const input = await body(req); validate(input);
-      const post = { id: randomUUID(), account: input.account, content: input.content.trim(), scheduledAt: input.scheduledAt || null, status: 'pending', createdAt: new Date().toISOString() };
+      const post = { id: randomUUID(), account: 'main', content: input.content.trim(), scheduledAt: input.scheduledAt || null, status: 'pending', createdAt: new Date().toISOString() };
       await updatePosts(posts => posts.unshift(post));
       return json(res, 201, post);
     }
@@ -53,7 +53,7 @@ const server = http.createServer(async (req, res) => {
     if (match && req.method === 'PATCH') {
       const input = await body(req);
       if (!['pending', 'approved', 'rejected'].includes(input.status)) return json(res, 400, { error: '状態が正しくありません' });
-      const post = await updatePosts(posts => { const p = posts.find(p => p.id === match[1]); if (p) p.status = input.status; return p; });
+      const post = await updatePosts(posts => { const p = posts.find(p => p.id === match[1] && p.account === 'main'); if (p) p.status = input.status; return p; });
       return post ? json(res, 200, post) : json(res, 404, { error: '投稿が見つかりません' });
     }
     if (req.method !== 'GET') return json(res, 404, { error: '見つかりません' });

@@ -1,7 +1,7 @@
 import { button, row } from './event-ui.js';
 
 export const COMPONENTS_V2 = 1 << 15;
-export const discordAccount = account => account === 'main' ? 'メイン' : 'サブ';
+export const discordAccount = () => 'メイン';
 
 export function card(heading, detail, { controls = [], image, accent } = {}) {
   const components = [{ type: 10, content: `## ${heading}` }];
@@ -12,11 +12,8 @@ export function card(heading, detail, { controls = [], image, accent } = {}) {
 }
 
 export function intakePrompt(messageId, authorId) {
-  return card('広報に素材を送る', '公開の許可を確認し、希望する投稿先を選んでください。\nメインは公式告知、サブは日常の紹介向けです。広報担当が確認するまで公開されません。', {
-    controls: [row(
-      button(`intake:main:${messageId}:${authorId}`, 'メイン', 1),
-      button(`intake:sub:${messageId}:${authorId}`, 'サブ', 1)
-    )]
+  return card('広報に素材を送る', 'Xでの公開に必要な許可を確認してから送ってください。広報担当が内容を確認します。', {
+    controls: [row(button(`intake:${messageId}:${authorId}`, '素材を送る', 1))]
   });
 }
 
@@ -45,7 +42,7 @@ export function panelLauncher(origin) {
 
 export function panelHome(origin) {
   if (origin) return {
-    content: '**広報パネル**\n素材の提出は受付チャンネルでBotにメンションし、投稿先を選びます。募集や編集はWebから行えます。',
+    content: '**広報パネル**\n素材の提出は受付チャンネルでBotにメンションし、「素材を送る」を押します。募集や編集はWebから行えます。',
     embeds: [],
     components: [row(button('panel:posts', '投稿状況'), adminLink(origin))]
   };

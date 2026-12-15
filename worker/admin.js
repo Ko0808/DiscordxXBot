@@ -85,15 +85,14 @@ async function eventOptions(db, services, selected) {
   return results;
 }
 
-async function latestPosts(db, user, { account = '', status = '', limit = 12, offset = 0 } = {}) {
+async function latestPosts(db, user, { status = '', limit = 12, offset = 0 } = {}) {
   const condition = status === 'pending' ? "status = 'pending' AND error IS NULL"
     : status === 'issue' ? "(status = 'unknown' OR (status = 'pending' AND error IS NOT NULL))"
       : status ? 'status = ?' : '1 = 1';
   const args = [roleAllowed(user), user.id];
-  if (account) args.push(account);
   if (condition === 'status = ?') args.push(status);
   const { results } = await db.prepare(`SELECT ${POSTS} FROM posts
-    WHERE (? = 1 OR author_id = ?) ${account ? 'AND account = ?' : ''} AND (${condition})
+    WHERE account = 'main' AND (? = 1 OR author_id = ?) AND (${condition})
     ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`).bind(...args, limit, offset).all();
   return results;
 }
@@ -115,24 +114,24 @@ async function loadCalendar(env, services, user, month) {
     env.DB.prepare(`SELECT count(CASE WHEN status = 'pending' AND error IS NULL THEN 1 END) AS waiting,
       count(CASE WHEN status = 'queued' THEN 1 END) AS queued,
       count(CASE WHEN status = 'unknown' OR (status = 'pending' AND error IS NOT NULL) THEN 1 END) AS issue
-      FROM posts WHERE ? = 1 OR author_id = ?`).bind(roleAllowed(user), user.id).first(),
+      FROM posts WHERE account = 'main' AND (? = 1 OR author_id = ?)`).bind(roleAllowed(user), user.id).first(),
     latestPosts(env.DB, user, { limit: 4 })
   ]);
   if (user.manager) {
     await materialsTable(env.DB);
-    counts.materials = (await env.DB.prepare("SELECT COUNT(*) AS n FROM materials WHERE status = 'new'").first()).n;
+    counts.materials = (await env.DB.prepare("SELECT COUNT(*) AS n FROM materials WHERE account = 'main' AND status = 'new'").first()).n;
   }
   return { events: events.results, counts, recent };
 }
 
 async function showCompose(env, services, user, given, notice, code) {
-  const { kind = '', eventId = '', account = 'main', id = newId() } = given;
+  const { kind = '', eventId = '', id = newId() } = given;
   const events = await eventOptions(env.DB, services, eventId);
   const initial = Object.hasOwn(TEMPLATES, kind)
     ? fillTemplate((await templates(env.DB)).find(item => item.kind === kind).body, events.find(event => event.id === eventId))
     : '';
   return page({ title: '投稿を作る', user, tab: 'compose', notice, issue: Boolean(notice), status: code,
-    main: compose({ previous: given.previous, rule: given.rule, removeImage: given.removeImage, id, events, eventId, kind, account, material: given.material, content: given.content ?? initial }) });
+    main: compose({ previous: given.previous, rule: given.rule, removeImage: given.removeImage, id, events, eventId, kind, material: given.material, content: given.content ?? initial }) });
 }
 
 async function materialImage(env, services, material) {
@@ -155,7 +154,7 @@ async function loadPrevious(env, services, user, id) {
   await services.eventLinksTable(env.DB);
   const post = await env.DB.prepare(`SELECT p.*, COALESCE(r.root_id,p.id) AS root_id, l.event_id, l.template_kind
     FROM posts p LEFT JOIN post_revisions r ON p.id = r.post_id LEFT JOIN post_event_links l ON p.id = l.post_id
-    WHERE p.id = ? AND p.buffer_id IS NULL AND (p.status = 'rejected' OR (p.status = 'pending' AND p.error IS NOT NULL))`).bind(id).first();
+    WHERE p.id = ? AND p.account = 'main' AND p.buffer_id IS NULL AND (p.status = 'rejected' OR (p.status = 'pending' AND p.error IS NOT NULL))`).bind(id).first();
   if (!post) throw new AdminError(409, 'この申請は修正できません。最新の投稿状況を確認してください。');
   const review = await services.webReview(env, id).catch(() => null);
   post.review = review;
@@ -165,12 +164,12 @@ async function loadPrevious(env, services, user, id) {
   return post;
 }
 
-async function checkWindow(env, services, account, start, end) {
-  if (!['main','sub'].includes(account) || !start || !end || Date.parse(end) <= Date.now() ||
+async function checkWindow(env, services, start, end) {
+  if (!start || !end || Date.parse(end) <= Date.now() ||
       Date.parse(start) > Date.parse(end) || Date.parse(end) - Date.parse(start) > 365 * 86400000)
     return { issue: '開始日時と未来の期限を365日以内の範囲で指定してください。' };
   try {
-    const slot = await services.availableSlot(env, account, start, end);
+    const slot = await services.availableSlot(env, start, end);
     return slot ? { slot } : { issue: '投稿期限までに空き枠がありません。範囲を広げるか、日時指定に変更してください。' };
   } catch {
     return { issue: 'Bufferの予定を確認できません。少し待ってから再確認してください。' };
@@ -178,7 +177,7 @@ async function checkWindow(env, services, account, start, end) {
 }
 
 async function submitCompose(env, services, user, form) {
-  const entry = { id: string(form, 'id'), kind: string(form, 'kind'), eventId: string(form, 'event'), account: string(form, 'account'), content: string(form, 'content') };
+  const entry = { id: string(form, 'id'), kind: string(form, 'kind'), eventId: string(form, 'event'), content: string(form, 'content') };
   const materialId = string(form, 'material');
   const previousId = string(form, 'previous');
   if (previousId && materialId) throw new AdminError(400, '申請元を確認してください。');
@@ -189,14 +188,14 @@ async function submitCompose(env, services, user, form) {
   if (materialId) {
     if (!user.manager || !numeric(materialId)) throw new AdminError(403, '素材の編集には広報担当ロールが必要です。');
     await materialsTable(env.DB);
-    material = await env.DB.prepare('SELECT * FROM materials WHERE id = ?').bind(materialId).first();
+    material = await env.DB.prepare('SELECT * FROM materials WHERE id = ? AND account = \'main\'').bind(materialId).first();
     if (!material || material.status !== 'new') throw new AdminError(409, 'この素材は処理済みか、確認が必要です。');
     entry.id = material.id;
     entry.material = material;
   }
   const fail = message => showCompose(env, services, user, entry,
     form.get('image')?.size ? message + ' 選択したファイルは再添付してください。' : message, 400);
-  if (!numeric(entry.id) || !['main', 'sub'].includes(entry.account)) return fail('投稿先を確認してください。');
+  if (!numeric(entry.id) || (form.has('account') && string(form, 'account') !== 'main')) return fail('投稿案を開き直してください。');
   if (entry.kind && !Object.hasOwn(TEMPLATES, entry.kind)) return fail('テンプレートを選び直してください。');
   if (entry.eventId && !await findEvent(env.DB, entry.eventId)) return fail('対象イベントを選び直してください。');
   const mode = string(form, 'schedule_mode');
@@ -209,7 +208,7 @@ async function submitCompose(env, services, user, form) {
     const daysBefore = Number(string(form, 'days_before'));
     entry.rule = { mode, start_at: startAt, end_at: endAt, fixed_at: fixedAt, days_before: daysBefore };
     if (mode === 'auto') {
-      const { issue } = await checkWindow(env, services, entry.account, startAt, endAt);
+      const { issue } = await checkWindow(env, services, startAt, endAt);
       if (issue) return fail(issue);
     }
     if (!['auto', 'fixed', 'countdown'].includes(mode) ||
@@ -238,13 +237,13 @@ async function submitCompose(env, services, user, form) {
     catch { return fail('画像を取得できません。再添付してください。'); }
   }
   if (material) {
-    const claimed = await env.DB.prepare("UPDATE materials SET status = 'submitting' WHERE id = ? AND status = 'new' RETURNING id").bind(material.id).first();
+    const claimed = await env.DB.prepare("UPDATE materials SET status = 'submitting' WHERE id = ? AND account = 'main' AND status = 'new' RETURNING id").bind(material.id).first();
     if (!claimed) throw new AdminError(409, 'この素材はすでに処理中です。');
   }
   let result;
   try {
     result = await services.sendForApproval(env, {
-      id: entry.id, author: user.id, account: entry.account, content: entry.content, imageFile, preview: true, v2: true,
+      id: entry.id, author: user.id, content: entry.content, imageFile, preview: true, v2: true,
       eventId: entry.eventId || undefined, kind: entry.kind || null, scheduleRule, previous
     });
   } catch (error) {
@@ -302,7 +301,7 @@ async function adminPage(request, url, env, services, user, ctx) {
     }
     await services.eventLinksTable(env.DB);
     const posts = await env.DB.prepare(`SELECT p.id, p.content, p.status, p.error, l.template_kind FROM posts p JOIN post_event_links l ON l.post_id = p.id
-      WHERE l.event_id = ? AND (? = 1 OR p.author_id = ?) ORDER BY p.created_at DESC, p.id DESC LIMIT 24`).bind(event.id, roleAllowed(user), user.id).all();
+      WHERE l.event_id = ? AND p.account = 'main' AND (? = 1 OR p.author_id = ?) ORDER BY p.created_at DESC, p.id DESC LIMIT 24`).bind(event.id, roleAllowed(user), user.id).all();
     return render(event.name, 'events', eventDetail(event, posts.results, canEdit));
   }
   if (path === '/admin/templates') {
@@ -341,7 +340,7 @@ async function adminPage(request, url, env, services, user, ctx) {
     await requestTables(env.DB);
     const { results } = await env.DB.prepare(`SELECT m.*, q.title FROM materials m
       LEFT JOIN material_responses r ON r.material_id = m.id LEFT JOIN material_requests q ON q.id = r.request_id
-      WHERE m.status IN ('new','submitting') ORDER BY m.created_at DESC LIMIT 100`).all();
+      WHERE m.account = 'main' AND m.status IN ('new','submitting') ORDER BY m.created_at DESC LIMIT 100`).all();
     const requests = await env.DB.prepare(`SELECT q.*, COUNT(r.material_id) AS total FROM material_requests q
       LEFT JOIN material_responses r ON q.id = r.request_id GROUP BY q.id ORDER BY closed, deadline DESC LIMIT 100`).all();
     return render('素材の募集・確認', 'materials', materialsPage(results, requests.results, newId(), url.searchParams.has('new')));
@@ -350,7 +349,7 @@ async function adminPage(request, url, env, services, user, ctx) {
   if (dismissRoute && postRequest) {
     if (!user.manager) throw new AdminError(403, '素材の確認には広報担当ロールが必要です。');
     await materialsTable(env.DB);
-    const dismissed = await env.DB.prepare("UPDATE materials SET status = 'dismissed' WHERE id = ? AND status = 'new' RETURNING id").bind(dismissRoute[1]).first();
+    const dismissed = await env.DB.prepare("UPDATE materials SET status = 'dismissed' WHERE id = ? AND account = 'main' AND status = 'new' RETURNING id").bind(dismissRoute[1]).first();
     if (dismissed) await notifyAuthor(env, dismissed.id, '今回は掲載を見送りました。ご協力ありがとうございました。');
     return redirectTo('/admin/materials?notice=dismissed');
   }
@@ -358,7 +357,7 @@ async function adminPage(request, url, env, services, user, ctx) {
   if (imageRoute && !postRequest) {
     if (!user.manager) throw new AdminError(403, '素材の確認には広報担当ロールが必要です。');
     await materialsTable(env.DB);
-    const material = await env.DB.prepare('SELECT * FROM materials WHERE id = ?').bind(imageRoute[1]).first();
+    const material = await env.DB.prepare('SELECT * FROM materials WHERE id = ? AND account = \'main\'').bind(imageRoute[1]).first();
     if (!material?.has_image) throw new AdminError(404, '画像が見つかりません。');
     const image = await materialImage(env, services, material);
     return new Response(image.bytes, { headers: { 'content-type': image.extension === 'png' ? 'image/png' : 'image/jpeg', 'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff' } });
@@ -374,23 +373,23 @@ async function adminPage(request, url, env, services, user, ctx) {
   }
   if (path === '/admin/slots' && !postRequest) {
     const form = url.searchParams;
-    return Response.json(await checkWindow(env, services, string(form,'account'), jstInput(string(form,'start_at')), jstInput(string(form,'end_at'))),
+    return Response.json(await checkWindow(env, services, jstInput(string(form,'start_at')), jstInput(string(form,'end_at'))),
       { headers: { 'cache-control': 'no-store' } });
   }
   if (path === '/admin/compose') {
     if (postRequest) return submitCompose(env, services, user, await readForm(request));
     if (url.searchParams.has('previous')) {
       const previous = await loadPrevious(env, services, user, url.searchParams.get('previous'));
-      return showCompose(env, services, user, { previous, account: previous.account, content: previous.content,
+      return showCompose(env, services, user, { previous, content: previous.content,
         rule: previous.rule, eventId: previous.event_id ?? '', kind: previous.template_kind ?? '' });
     }
     const materialId = url.searchParams.get('material');
     if (materialId) {
       if (!user.manager || !numeric(materialId)) throw new AdminError(403, '素材の編集には広報担当ロールが必要です。');
       await materialsTable(env.DB);
-      const material = await env.DB.prepare('SELECT * FROM materials WHERE id = ?').bind(materialId).first();
+      const material = await env.DB.prepare('SELECT * FROM materials WHERE id = ? AND account = \'main\'').bind(materialId).first();
       if (!material || material.status !== 'new') throw new AdminError(409, 'この素材は処理済みか、確認が必要です。');
-      return showCompose(env, services, user, { id: material.id, material, account: material.account, content: material.content });
+      return showCompose(env, services, user, { id: material.id, material, content: material.content });
     }
     const kind = url.searchParams.get('kind');
     const eventId = url.searchParams.get('event');
@@ -402,17 +401,16 @@ async function adminPage(request, url, env, services, user, ctx) {
     return Response.json({ weightedLength, valid }, { headers: { 'cache-control': 'no-store' } });
   }
   if (path === '/admin/posts' && !postRequest) {
-    const account = ['main', 'sub'].includes(url.searchParams.get('account')) ? url.searchParams.get('account') : '';
     const status = ['pending', 'queued', 'issue', 'rejected'].includes(url.searchParams.get('status')) ? url.searchParams.get('status') : '';
     const number = Number(url.searchParams.get('offset'));
     const offset = Number.isSafeInteger(number) ? Math.max(0, number) : 0;
-    const posts = await latestPosts(env.DB, user, { account, status, offset });
-    return render('投稿状況', 'posts', postsPage(await Promise.all(posts.map(post => withLiveStatus(env, post))), account, status, offset));
+    const posts = await latestPosts(env.DB, user, { status, offset });
+    return render('投稿状況', 'posts', postsPage(await Promise.all(posts.map(post => withLiveStatus(env, post))), status, offset));
   }
   const postRoute = /^\/admin\/posts\/(\d{1,22})$/.exec(path);
   if (postRoute) {
     const id = postRoute[1];
-    const post = await env.DB.prepare(`SELECT ${POSTS} FROM posts WHERE id = ? AND (? = 1 OR author_id = ?)`).bind(id, roleAllowed(user), user.id).first();
+    const post = await env.DB.prepare(`SELECT ${POSTS} FROM posts WHERE id = ? AND account = 'main' AND (? = 1 OR author_id = ?)`).bind(id, roleAllowed(user), user.id).first();
     if (!post) throw new AdminError(404, '投稿が見つかりません。');
     if (postRequest) {
       if (!user.approver) throw new AdminError(403, '承認担当ロールが必要です。');

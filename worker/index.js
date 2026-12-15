@@ -187,7 +187,7 @@ async function signatureError(request, raw, configuredKey) {
   }
 }
 async function bufferPost(post, env, assets, dueAt) {
-  const channel = post.account === 'main' ? env.BUFFER_MAIN_CHANNEL_ID : env.BUFFER_SUB_CHANNEL_ID;
+  const channel = env.BUFFER_MAIN_CHANNEL_ID;
   const input = {
     text: post.content, channelId: channel.trim(), schedulingType: 'automatic', assets,
     ...(dueAt ? { mode: 'customScheduled', dueAt } : { mode: 'addToQueue' })
@@ -245,7 +245,7 @@ async function installPanel(interaction, env) {
 async function showPostStatuses(interaction, env) {
   const all = isApprover(interaction, env);
   const posts = await env.DB.prepare(`SELECT account, status, buffer_id, error, substr(content, 1, 64) AS title
-    FROM posts WHERE (? = 1 OR author_id = ?) ORDER BY created_at DESC, id DESC LIMIT 8`)
+    FROM posts WHERE account = 'main' AND (? = 1 OR author_id = ?) ORDER BY created_at DESC, id DESC LIMIT 8`)
     .bind(all ? 1 : 0, interaction.member.user.id).all();
   const rows = await Promise.all(posts.results.map(async post => {
     let status = ({ pending: post.error ? '要対応' : '承認待ち', processing: '予約処理中', superseded: '修正済み', rejected: '差し戻し', unknown: '要対応' })[post.status] ?? 'Bufferに登録済み';
@@ -396,7 +396,7 @@ async function handleEventCommand(interaction, env) {
     await editMessage(interaction, { content: 'イベントの処理に失敗しました。時間をおいてもう一度お試しください。' });
   }
 }
-async function submitLatestMessage(interaction, env, account) {
+async function submitLatestMessage(interaction, env) {
   try {
     const message = await latestAuthorMessage(interaction, env.DISCORD_BOT_TOKEN);
     if (!message) {
@@ -435,7 +435,7 @@ async function submitLatestMessage(interaction, env, account) {
         return;
       }
     }
-    const result = await sendForApproval(env, { id: interaction.id, author: interaction.member.user.id, account, content, imageUrl });
+    const result = await sendForApproval(env, { id: interaction.id, author: interaction.member.user.id, content, imageUrl });
     if (!result.duplicate) await editMessage(interaction, { content: result.error ?? 'あなたの最新の投稿を承認チャンネルに申請しました。' });
   } catch (error) {
     console.error('Latest message submission failed', interaction.id, error.message);
@@ -443,7 +443,7 @@ async function submitLatestMessage(interaction, env, account) {
   }
 }
 
-async function submitMention(interaction, env, { account, sourceId, author }) {
+async function submitMention(interaction, env, { sourceId, author }) {
   const finish = content => editMessage(interaction, { content });
   try {
     const source = await fetch(`https://discord.com/api/v10/channels/${interaction.channel_id}/messages/${sourceId}`, {
@@ -452,7 +452,7 @@ async function submitMention(interaction, env, { account, sourceId, author }) {
     });
     if (!source.ok) return finish(source.status === 404
       ? '元の投稿が見つかりません。本文と画像をメンション付きで送り直してください。'
-      : '元の投稿を取得できませんでした。少し待ってから、もう一度投稿先を選んでください。');
+      : '元の投稿を取得できませんでした。少し待ってから、もう一度「素材を送る」を押してください。');
     const message = await source.json();
     const botId = interaction.message.author.id;
     const mention = new RegExp(`<@!?${botId}>`, 'g');
@@ -461,7 +461,7 @@ async function submitMention(interaction, env, { account, sourceId, author }) {
     }
     const content = message.content.replace(mention, '').trim();
     const attachments = message.attachments ?? [];
-    if (attachments.length > 1) return finish('画像は1枚までです。元の投稿を編集して、もう一度投稿先を選んでください。');
+    if (attachments.length > 1) return finish('画像は1枚までです。元の投稿を編集して、もう一度「素材を送る」を押してください。');
     if (!content && !attachments.length) return finish('本文または画像を元の投稿に追加してください。');
     if (attachments.length) {
       const image = attachments[0];
@@ -475,7 +475,7 @@ async function submitMention(interaction, env, { account, sourceId, author }) {
         return finish(error.message);
       }
     }
-    const saved = await saveMaterial(env.DB, { id: sourceId, replyTo: message.message_reference?.message_id, author, channel: interaction.channel_id, account, content, attachmentId: attachments[0]?.id });
+    const saved = await saveMaterial(env.DB, { id: sourceId, replyTo: message.message_reference?.message_id, author, channel: interaction.channel_id, content, attachmentId: attachments[0]?.id });
     if (saved?.closed) return finish("この募集は締め切りました。自主提出は返信せず新しいメンションで送ってください。");
     if (!saved) return finish('この素材はすでに受付済みです。');
     await finish('素材を受け付けました。広報担当者が内容を確認します。');
@@ -490,7 +490,8 @@ async function submitMention(interaction, env, { account, sourceId, author }) {
   }
 }
 
-async function sendForApproval(env, { id, author, account, content, imageUrl, imageFile, preview = false, v2 = false, eventId, kind, scheduleRule, previous }) {
+async function sendForApproval(env, { id, author, content, imageUrl, imageFile, preview = false, v2 = false, eventId, kind, scheduleRule, previous }) {
+  const account = 'main';
   const countdown = v2 ? await resolveCountdown(env, { id, account, content }, eventId) : null;
   const db = env.DB;
   if (eventId) await eventLinksTable(db);
@@ -498,7 +499,7 @@ async function sendForApproval(env, { id, author, account, content, imageUrl, im
   // Each dependent insert runs only when its predecessor inserted a row.
   const statements = [previous
     ? db.prepare(`INSERT INTO posts (id, account, content, status, author_id)
-        SELECT ?, ?, ?, 'pending', ? FROM posts WHERE id = ? AND status = ? AND buffer_id IS NULL
+        SELECT ?, ?, ?, 'pending', ? FROM posts WHERE id = ? AND account = 'main' AND status = ? AND buffer_id IS NULL
         AND (status = 'rejected' OR (status = 'pending' AND error IS NOT NULL))
         AND NOT EXISTS (SELECT 1 FROM post_revisions WHERE previous_id = posts.id)
         ON CONFLICT(id) DO NOTHING RETURNING id`).bind(id, account, content, author, previous.id, previous.status)
@@ -524,7 +525,7 @@ async function sendForApproval(env, { id, author, account, content, imageUrl, im
     }),
     nonce: id, enforce_nonce: true, allowed_mentions: { parse: [] }
   } : {
-    content: `📝 投稿申請｜${account === 'main' ? 'メイン' : 'サブ'}\n申請者: <@${author}>\n\n${content}`,
+    content: `📝 投稿申請｜メイン\n申請者: <@${author}>\n\n${content}`,
     allowed_mentions: { parse: [] },
     embeds: embedUrl ? [{ title: IMAGE_LABEL, image: { url: embedUrl } }] : [],
     components: [row(
@@ -563,11 +564,11 @@ async function sendForApproval(env, { id, author, account, content, imageUrl, im
   // A server error can arrive after Discord accepted the request.
   if (approval.status >= 500) throw new Error(`Discord approval HTTP ${approval.status}`);
   if (preview) {
-    const remove = db.prepare("DELETE FROM posts WHERE id = ? AND status = 'pending'").bind(id);
+    const remove = db.prepare("DELETE FROM posts WHERE id = ? AND account = 'main' AND status = 'pending'").bind(id);
     if (previous) await db.batch([remove, db.prepare("UPDATE posts SET status = ? WHERE id = ? AND status = 'superseded' AND changes() = 1").bind(previous.status, previous.id)]);
     else await remove.run();
   } else {
-    await env.DB.prepare("UPDATE posts SET status = 'rejected', error = ? WHERE id = ? AND status = 'pending'").bind(`discord_approval_http_${approval.status}`, id).run();
+    await env.DB.prepare("UPDATE posts SET status = 'rejected', error = ? WHERE id = ? AND account = 'main' AND status = 'pending'").bind(`discord_approval_http_${approval.status}`, id).run();
   }
   return { error: `承認チャンネルに送れませんでした（HTTP ${approval.status}）。Botの権限とチャンネル設定を確認してください。` };
 }
@@ -631,14 +632,14 @@ async function handleDecision(interaction, env, id, status, imageUrls, reason, e
     if (content !== undefined) await showRejection(interaction, content, reason, edit);
     return;
   }
-  const changed = await env.DB.prepare("UPDATE posts SET status = ? WHERE id = ? AND status = 'pending' RETURNING id, account, content").bind(status, id).first();
+  const changed = await env.DB.prepare("UPDATE posts SET status = ? WHERE id = ? AND account = 'main' AND status = 'pending' RETURNING id, account, content").bind(status, id).first();
   if (!changed) return;
   await processApproval(interaction, changed, env, imageUrls, edit);
 }
 
 async function rejectPendingPost(env, id, reason) {
   const post = await env.DB.prepare(`UPDATE posts SET status = 'rejected', error = ?
-    WHERE id = ? AND status = 'pending' AND buffer_id IS NULL RETURNING content`)
+    WHERE id = ? AND account = 'main' AND status = 'pending' AND buffer_id IS NULL RETURNING content`)
     .bind(reason ? `review:${reason}` : null, id).first();
   if (post) await notifyAuthor(env, id, '投稿案が差し戻されました。広報で再検討します。');
   return post?.content;
@@ -659,7 +660,7 @@ function approvalAttachmentUrls(message) {
 }
 
 async function handleEventChoice(interaction, env, id, operation) {
-  const post = await env.DB.prepare("SELECT id, author_id, account, content FROM posts WHERE id = ? AND status = 'pending'").bind(id).first();
+  const post = await env.DB.prepare("SELECT id, author_id, account, content FROM posts WHERE id = ? AND account = 'main' AND status = 'pending'").bind(id).first();
   if (!post) return;
   await eventsTable(env.DB);
   let choices;
@@ -669,7 +670,7 @@ async function handleEventChoice(interaction, env, id, operation) {
     if (event) {
       await eventLinksTable(env.DB);
       await env.DB.prepare(`INSERT INTO post_event_links (post_id, event_id)
-        SELECT id, ? FROM posts WHERE id = ? AND status = 'pending'
+        SELECT id, ? FROM posts WHERE id = ? AND account = 'main' AND status = 'pending'
         ON CONFLICT(post_id) DO UPDATE SET event_id = excluded.event_id`).bind(eventId, id).run();
     }
   } else {
@@ -690,25 +691,24 @@ function editDecisionMessage(interaction, heading, content, controls = [], edit 
   if (interaction.message?.flags & COMPONENTS_V2) return edit(card(heading, content, { controls }));
   return edit({ content: `${heading}\n\n${content}`, components: controls });
 }
-async function availableSlot(env, account, earliest, latest) {
-  const channel = account === 'main' ? env.BUFFER_MAIN_CHANNEL_ID : env.BUFFER_SUB_CHANNEL_ID;
+async function availableSlot(env, earliest, latest) {
+  const channel = env.BUFFER_MAIN_CHANNEL_ID;
   if (!env.BUFFER_ORGANIZATION_ID?.trim() || !channel?.trim()) throw new Error('Missing Buffer configuration');
   await bookingSlotsTable(env.DB);
   const [remote, local] = await Promise.all([
     channelPosts(env, channel.trim(), false, AbortSignal.timeout(5500)),
     env.DB.prepare('SELECT due_at FROM post_booking_slots WHERE account = ? AND due_at >= ?')
-      .bind(account, new Date(Date.now() - 3600000).toISOString()).all()
+      .bind('main', new Date(Date.now() - 3600000).toISOString()).all()
   ]);
   return selectAvailableSlot({ now: Date.now(), earliest, latest,
     occupied: [...remote.map(item => item.dueAt), ...local.results.map(item => item.due_at)] });
 }
 
 async function processApproval(interaction, post, env, imageUrls, edit) {
-  const channel = post.account === 'main' ? env.BUFFER_MAIN_CHANNEL_ID : env.BUFFER_SUB_CHANNEL_ID;
+  const channel = env.BUFFER_MAIN_CHANNEL_ID;
   if (!env.BUFFER_API_KEY?.trim() || !channel?.trim()) {
     await env.DB.prepare("UPDATE posts SET status = 'pending' WHERE id = ? AND status = 'processing'").bind(post.id).run();
-    const account = post.account === 'main' ? 'メイン' : 'サブ';
-    const detail = `${account}のBuffer設定が不足しています。設定後、もう一度承認してください。`;
+    const detail = `メインのBuffer設定が不足しています。設定後、もう一度承認してください。`;
     if (interaction.message?.flags & COMPONENTS_V2) {
       const review = interaction.message.components?.[0];
       await edit({
@@ -737,7 +737,7 @@ async function processApproval(interaction, post, env, imageUrls, edit) {
         plan = Date.parse(dueAt) > Date.now() ? { dueAt, reason: '開催日から逆算・18時' } : { issue: '逆算した日時が過ぎています。' };
       }
     } else if (rule.mode === 'auto') {
-      const dueAt = await availableSlot(env, post.account, rule.start_at, rule.end_at);
+      const dueAt = await availableSlot(env, rule.start_at, rule.end_at);
       plan = dueAt ? { dueAt, reason: '既存投稿との間隔を確保' } : { issue: '投稿期限までに空き枠がありません。' };
     } else plan = { issue: '予約方法を確認してください。' };
   } catch (error) {
@@ -849,7 +849,7 @@ async function webDecision(env, { id, status, reason, eventId }, ctx) {
   if (eventId) {
     await eventLinksTable(env.DB);
     await env.DB.prepare(`INSERT INTO post_event_links (post_id, event_id)
-      SELECT id, ? FROM posts WHERE id = ? AND status = 'pending' AND account = 'main'
+      SELECT id, ? FROM posts WHERE id = ? AND account = 'main' AND status = 'pending'
       ON CONFLICT(post_id) DO UPDATE SET event_id = excluded.event_id`).bind(eventId, id).run();
   }
   const hasImage = review.message.attachments?.length || review.message.embeds?.some(embed => embed.title === IMAGE_LABEL) ||
@@ -913,16 +913,17 @@ export default { async fetch(request, env, ctx) {
     ctx.waitUntil(handleEventChoice(i, env, eventChoice[2], eventChoice[1]).catch(error => console.error('Event choice failed', error.name)));
     return response({ type: 6 });
   }
-  const intake = i.type === 3 && /^intake:(main|sub):(\d+):(\d+)$/.exec(action);
+  if (i.type === 3 && action.startsWith('intake:sub:')) return response(ephemeral('この受付ボタンは終了しました。素材をBotへのメンション付きで送り直してください。'));
+  const intake = i.type === 3 && /^intake:(?:main:)?(\d+):(\d+)$/.exec(action);
   if (intake) {
-    const [, account, sourceId, author] = intake;
-    if (i.member?.user?.id !== author) return response(ephemeral('投稿者本人が投稿先を選択してください。'));
+    const [, sourceId, author] = intake;
+    if (i.member?.user?.id !== author) return response(ephemeral('投稿者本人が「素材を送る」を押してください。'));
     if (!env.DISCORD_INTAKE_CHANNEL_ID || i.channel_id !== env.DISCORD_INTAKE_CHANNEL_ID.trim() ||
         i.message?.author?.id !== i.application_id || i.message?.message_reference?.message_id !== sourceId) {
       return response(ephemeral('元の投稿に付いたボタンから選択してください。'));
     }
     if (!env.DISCORD_BOT_TOKEN?.trim() || !env.DISCORD_APPROVAL_CHANNEL_ID?.trim()) return response(ephemeral('Botまたは承認チャンネルの設定が不足しています。'));
-    ctx.waitUntil(submitMention(i, env, { account, sourceId, author }).catch(error => console.error('Mention response failed', sourceId, error.name)));
+    ctx.waitUntil(submitMention(i, env, { sourceId, author }).catch(error => console.error('Mention response failed', sourceId, error.name)));
     return response({ type: 5, data: { flags: 64 } });
   }
   if (i.type === 2 && i.data?.name === 'イベント登録' && !i.data.options?.length) return showModal(eventForm());
@@ -989,13 +990,13 @@ export default { async fetch(request, env, ctx) {
   }
   if (i.type === 2 && ['投稿申請', 'toukou'].includes(i.data?.name)) {
     const opts = Object.fromEntries((i.data.options || []).map(o => [o.name, o.value]));
+    if (opts.投稿先 !== undefined && opts.投稿先 !== 'main') return response(ephemeral('この投稿先の受付は終了しました。コマンドを開き直してください。'));
     if (opts.本文 === undefined) {
-      if (!['main', 'sub'].includes(opts.投稿先)) return response(ephemeral('投稿先を確認してください。'));
       if (!env.DISCORD_BOT_TOKEN?.trim() || !env.DISCORD_APPROVAL_CHANNEL_ID?.trim()) return response(ephemeral('Botまたは承認チャンネルの設定が不足しています。'));
-      ctx.waitUntil(submitLatestMessage(i, env, opts.投稿先).catch(error => console.error('Latest message response failed', i.id, error.message)));
+      ctx.waitUntil(submitLatestMessage(i, env).catch(error => console.error('Latest message response failed', i.id, error.message)));
       return response({ type: 5, data: { flags: 64 } });
     }
-    if (!['main', 'sub'].includes(opts.投稿先) || typeof opts.本文 !== 'string' || !opts.本文.trim() || opts.本文.length > 1500) return response(ephemeral('投稿先と本文を確認してください。本文は1500文字以内です。'));
+    if (typeof opts.本文 !== 'string' || !opts.本文.trim() || opts.本文.length > 1500) return response(ephemeral('本文を確認してください。本文は1500文字以内です。'));
     const content = opts.本文.trim();
     const { weightedLength, valid } = twitterText.parseTweet(content);
     if (weightedLength > X_POST_LIMIT) {
@@ -1021,14 +1022,14 @@ export default { async fetch(request, env, ctx) {
     const id = i.id;
     const saveAndRespond = async () => {
       try {
-        await env.DB.prepare('INSERT INTO posts (id, account, content, status, author_id) VALUES (?, ?, ?, ?, ?)').bind(id, opts.投稿先, content, 'pending', i.member.user.id).run();
+        await env.DB.prepare('INSERT INTO posts (id, account, content, status, author_id) VALUES (?, ?, ?, ?, ?)').bind(id, 'main', content, 'pending', i.member.user.id).run();
       } catch (error) {
         console.error('Post submission save failed', id, error.message);
         await editMessage(i, { content: '申請を保存できませんでした。' });
         return;
       }
       await editMessage(i, {
-        content: `📝 投稿申請｜${opts.投稿先 === 'main' ? 'メイン' : 'サブ'}\n申請者: <@${i.member.user.id}>\n\n${content}`,
+        content: `📝 投稿申請｜メイン\n申請者: <@${i.member.user.id}>\n\n${content}`,
         embeds: imageUrl ? [{ title: IMAGE_LABEL, image: { url: imageUrl } }] : [],
         components: [{ type: 1, components: [
           { type: 2, style: 3, label: '承認して予約', custom_id: `approve:${id}${imageUrl ? ':image' : ''}` },

@@ -13,7 +13,7 @@ function render() {
   if (!visible.length) { const empty = el('div', 'empty'); empty.append(el('div', 'empty-icon', '✉'), el('b', '', 'ここに投稿が並びます'), el('p', '', '投稿案を作成して、最初の一歩を始めましょう。')); list.append(empty); return; }
   for (const post of visible) {
     const card = el('article', 'post'); const top = el('div', 'post-top');
-    top.append(el('span', `account ${post.account}`, post.account === 'main' ? 'メイン' : 'サブ'), el('span', `status ${post.status}`, labels[post.status]));
+    top.append(el('span', `account ${post.account}`, 'メイン'), el('span', `status ${post.status}`, labels[post.status]));
     const content = el('p', 'post-content', post.content);
     const date = el('div', 'post-date', post.scheduledAt ? `希望日時 ${new Intl.DateTimeFormat('ja-JP', { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(post.scheduledAt))}` : '希望日時の指定なし');
     const actions = el('div', 'actions');
@@ -28,5 +28,5 @@ async function refresh() { posts = await request('/api/posts'); render(); }
 $('#filter').addEventListener('change', render);
 $('#content').addEventListener('input', () => { $('#length').textContent = `${[...$('#content').value].length} 文字（Xの正式な文字数判定は未対応）`; });
 $('#template').addEventListener('change', () => { if ($('#template').value !== 'free' && (!$('#content').value || confirm('本文をテンプレートで置き換えますか？'))) { $('#content').value = templates[$('#template').value]; $('#content').dispatchEvent(new Event('input')); } });
-$('#post-form').addEventListener('submit', async event => { event.preventDefault(); const message = $('#form-message'); try { await request('/api/posts', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ account: $('#account').value, content: $('#content').value, scheduledAt: $('#scheduled').value ? new Date($('#scheduled').value).toISOString() : null }) }); event.target.reset(); $('#length').textContent = '0 文字'; message.textContent = '投稿案を保存しました。'; await refresh(); } catch (error) { message.textContent = error.message; } });
+$('#post-form').addEventListener('submit', async event => { event.preventDefault(); const message = $('#form-message'); try { await request('/api/posts', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ content: $('#content').value, scheduledAt: $('#scheduled').value ? new Date($('#scheduled').value).toISOString() : null }) }); event.target.reset(); $('#length').textContent = '0 文字'; message.textContent = '投稿案を保存しました。'; await refresh(); } catch (error) { message.textContent = error.message; } });
 refresh().catch(error => { $('#post-list').textContent = `読み込みに失敗しました：${error.message}`; });

@@ -1,6 +1,6 @@
 CREATE TABLE IF NOT EXISTS posts (
   id TEXT PRIMARY KEY,
-  account TEXT NOT NULL CHECK (account IN ('main', 'sub')),
+  account TEXT NOT NULL CHECK (account = 'main'),
   content TEXT NOT NULL,
   status TEXT NOT NULL,
   author_id TEXT NOT NULL,

@@ -3,7 +3,6 @@ const form = document.querySelector('#compose');
 if (form) {
   const text = document.querySelector('#compose-text');
   const image = document.querySelector('#compose-image');
-  const account = document.querySelector('#account');
   const count = document.querySelector('#length');
   const removeImage = form.querySelector('[name="remove_image"]');
   const previewImage = document.querySelector('#preview-image');
@@ -39,7 +38,7 @@ if (form) {
     time.textContent = result.textContent = '空き枠を確認中…';
     try {
       const response = await fetch('/admin/slots?' + new URLSearchParams({
-        account: account.value, start_at: start.value, end_at: end.value
+        start_at: start.value, end_at: end.value
       }));
       const data = await response.json();
       if (request !== sequence) return;
@@ -54,7 +53,7 @@ if (form) {
     }
   }
   document.querySelector('#check-slot').addEventListener('click', checkSlot);
-  for (const input of [start, end, account, fields.fixed_at, fields.days_before, fields.event]) input.addEventListener('input', updateSchedule);
+  for (const input of [start, end, fields.fixed_at, fields.days_before, fields.event]) input.addEventListener('input', updateSchedule);
   function updateSchedule() {
     sequence++;
     clearTimeout(timer);
@@ -85,7 +84,6 @@ if (form) {
 
   function updatePreview() {
     document.querySelector('#preview-text').textContent = text.value.trim() || '入力した本文がここに表示されます。';
-    document.querySelector('#preview-account').textContent = account.value === 'sub' ? 'サブ' : 'メイン';
   }
   async function countText() {
     const content = text.value.trim();
@@ -137,7 +135,6 @@ if (form) {
     } finally { apply.disabled = false; }
   });
   text.addEventListener('blur', countText);
-  account.addEventListener('change', updatePreview);
   function updateImage() {
     if (previewUrl) URL.revokeObjectURL(previewUrl);
     previewUrl = undefined;

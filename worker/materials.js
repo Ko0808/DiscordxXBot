@@ -30,7 +30,7 @@ export async function announce(env, title, deadline, nonce) {
   if (!channel) throw new AdminError(503, 'Discordの素材受付チャンネルを設定してください。');
   await requestTables(env.DB);
   const message = await send(env, channel, {
-    content: `**素材募集**｜${title}\n締切：${displayTime(deadline)} JST\nこのメッセージに返信し、本文に <@${env.DISCORD_APPLICATION_ID.trim()}> を入力して素材を送ってください。画像は1枚までです。送信後に投稿先を選んでください。`,
+    content: `**素材募集**｜${title}\n締切：${displayTime(deadline)} JST\nこのメッセージに返信し、本文に <@${env.DISCORD_APPLICATION_ID.trim()}> を入力して素材を送ってください。画像は1枚までです。Botが返信したら「素材を送る」を押してください。`,
     nonce: 'req:' + nonce, enforce_nonce: true
   });
   await env.DB.prepare('INSERT OR IGNORE INTO material_requests (id,title,deadline) VALUES (?,?,?)').bind(message.id,title,deadline).run();
@@ -42,7 +42,7 @@ export async function notifyAuthor(env, id, outcome) {
     await materialsTable(env.DB);
     await revisionTable(env.DB);
     const source = await env.DB.prepare(`SELECT id, channel_id, author_id FROM materials
-      WHERE id = COALESCE((SELECT root_id FROM post_revisions WHERE post_id = ?), ?)`).bind(id,id).first();
+      WHERE account = 'main' AND id = COALESCE((SELECT root_id FROM post_revisions WHERE post_id = ?), ?)`).bind(id,id).first();
     if (!source) return;
     await send(env, source.channel_id, {
       content: `<@${source.author_id}> ご提供いただいた素材について、${outcome}`,
@@ -60,7 +60,7 @@ export const materialsTable = db => db.prepare(`CREATE TABLE IF NOT EXISTS mater
 
 export async function saveMaterial(db, material) {
   await materialsTable(db);
-  const values = [material.id, material.author, material.channel, material.account, material.content, material.attachmentId ? 1 : 0, material.attachmentId ?? null];
+  const values = [material.id, material.author, material.channel, 'main', material.content, material.attachmentId ? 1 : 0, material.attachmentId ?? null];
   if (material.replyTo) {
     await requestTables(db);
     const request = await db.prepare('SELECT * FROM material_requests WHERE id = ?').bind(material.replyTo).first();

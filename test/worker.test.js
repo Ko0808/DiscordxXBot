@@ -72,7 +72,7 @@ test('本人の最新メッセージを承認チャンネルに送り、応答�
     DB: { prepare: () => ({ bind: (...args) => ({ first: async () => { saved = args; return { id: args[0] }; } }) }) }
   };
   const interaction = { id: '300', type: 2, channel_id: '100', guild_id: '123', application_id: '456', token: 'test',
-    member: { user: { id: '789' } }, data: { name: '投稿申請', options: [{ name: '投稿先', value: 'main' }] } };
+    member: { user: { id: '789' } }, data: { name: '投稿申請', options: [] } };
   assert.deepEqual(await runInteraction(signedInteraction(privateKey, interaction), env), { type: 5, data: { flags: 64 } });
   assert.deepEqual(saved, ['300', 'main', '本文と画像', 'pending', '789']);
   assert.match(calls[0].url, /before=300/);
@@ -369,7 +369,7 @@ test('投稿先の設定が不足している場合、承認をやり直せる',
             if (sql.includes('post_schedule_rules')) return null;
             if (status !== 'pending') return null;
             status = 'processing';
-            return { id: '10', account: 'sub', content: 'テスト' };
+            return { id: '10', account: 'main', content: 'テスト' };
           },
           run: async () => {
             if (sql.includes("status = 'pending'")) status = 'pending';
@@ -386,10 +386,10 @@ test('投稿先の設定が不足している場合、承認をやり直せる',
   assert.deepEqual(await runInteraction(signedInteraction(privateKey, approval), env), { type: 6 });
   assert.equal(status, 'pending');
   assert.equal(bufferCalls, 0);
-  assert.match(reply.content, /サブのBuffer設定が不足/);
+  assert.match(reply.content, /メインのBuffer設定が不足/);
   assert.equal(reply.components, undefined);
 
-  env.BUFFER_SUB_CHANNEL_ID = 'sub-channel';
+  env.BUFFER_MAIN_CHANNEL_ID = 'main-channel';
   assert.deepEqual(await runInteraction(signedInteraction(privateKey, approval), env), { type: 6 });
   assert.equal(status, 'queued');
   assert.equal(bufferCalls, 1);

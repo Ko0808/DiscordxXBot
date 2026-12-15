@@ -172,6 +172,15 @@ test('WebでDiscordログインし、現在のロールでイベントと共通�
   assert.equal((await call('/admin/materials')).status, 403);
   assert.equal((await call('/admin/materials/301/image')).status, 403);
   roles = ['77'];
+  // The production schema can still contain records created before main-only mode.
+  db.exec("PRAGMA ignore_check_constraints = ON; INSERT INTO posts (id,account,content,status,author_id) VALUES ('330','sub','退避前の投稿','pending','789'); PRAGMA ignore_check_constraints = OFF;");
+  db.exec("INSERT INTO materials (id,author_id,channel_id,account,content) VALUES ('331','999','100','sub','退避前の素材');");
+  assert.doesNotMatch(await (await call('/admin/posts')).text(), /退避前の投稿/);
+  assert.doesNotMatch(await (await call('/admin/materials')).text(), /退避前の素材/);
+  assert.equal((await call('/admin/posts/330', form({ decision: 'approve' }))).status, 404);
+  assert.equal((await call('/admin/compose?material=331')).status, 409);
+  assert.equal((await call('/admin/compose', form({ id: '332', account: 'sub', content: 'サブへの投稿案' }))).status, 400);
+  assert.equal(db.prepare("SELECT status FROM posts WHERE id = '330'").get().status, 'pending');
   const request = { title: 'ポスター募集', deadline: '2036-01-03T12:00', nonce: '12345' };
   assert.equal((await call('/admin/requests', form(request))).status, 303);
   assert.match(await (await call('/admin')).text(), /未確認の素材<\/span><strong>1/);

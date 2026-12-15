@@ -66,10 +66,10 @@ test('メンションした本人の素材だけを広報の確認待ちに保�
     return result.json();
   }
   const prompt = intakePrompt('300', '789');
-  const [main, sub] = prompt.components[0].components.at(-1).components;
+  const [send] = prompt.components[0].components.at(-1).components;
   const picker = {
     message: { ...prompt, id: '301', author: { id: '456' }, message_reference: { message_id: '300' } },
-    data: { custom_id: main.custom_id }, member: { user: { id: '789' } }
+    data: { custom_id: send.custom_id }, member: { user: { id: '789' } }
   };
   const denied = await interact({ ...picker, member: { user: { id: '999' } } });
   assert.equal(denied.data.flags, 64);
@@ -89,7 +89,9 @@ test('メンションした本人の素材だけを広報の確認待ちに保�
   assert.equal(database.prepare('SELECT COUNT(*) AS n FROM materials').get().n, 0);
   database.exec("UPDATE material_requests SET closed=0");
   assert.deepEqual(await interact(picker), { type: 5, data: { flags: 64 } });
-  await interact({ ...picker, id: '401', data: { custom_id: sub.custom_id } });
+  await interact({ ...picker, id: '401', data: { custom_id: 'intake:sub:300:789' } });
+  await interact({ ...picker, id: '402' });
+  assert.match(calls.reply.content, /受付済み/);
   assert.equal(calls.review.length, 0);
   assert.equal(calls.buffer.length, 0);
   const saved = database.prepare('SELECT * FROM materials WHERE id = ?').get('300');

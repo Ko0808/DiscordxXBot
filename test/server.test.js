@@ -18,7 +18,7 @@ test('投稿案の保存、承認、再起動後の保持', async () => {
     await start();
     const bad = await request('/api/posts', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ account: 'other', content: 'test' }) });
     assert.equal(bad.status, 400);
-    const response = await request('/api/posts', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ account: 'sub', content: 'こんにちは' }) });
+    const response = await request('/api/posts', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ content: 'こんにちは' }) });
     assert.equal(response.status, 201); const post = await response.json(); assert.equal(post.status, 'pending');
     const updated = await request(`/api/posts/${post.id}/status`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ status: 'approved' }) }); assert.equal((await updated.json()).status, 'approved');
     child.kill(); await new Promise(resolve => child.once('exit', resolve)); await start();

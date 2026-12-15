@@ -4,7 +4,7 @@ import { countdownDays, eventDateFromInput, publicationPlan } from '../worker/sc
 
 const now = Date.parse('2026-12-07T01:00:00Z');
 const main = { id: '1', account: 'main', content: '焼き菓子の試食会' };
-const channelEnv = { BUFFER_MAIN_CHANNEL_ID: 'main-channel', BUFFER_SUB_CHANNEL_ID: 'sub-channel' };
+const channelEnv = { BUFFER_MAIN_CHANNEL_ID: 'main-channel' };
 
 test('月日を日本時間の次の開催日に解釈し、存在しない日付は保存しない', () => {
   assert.equal(eventDateFromInput('12/20', now), '2026-12-20');
@@ -45,15 +45,14 @@ test('AIはアカウント別の実績と利用できる候補だけを受け取
     }
     return Response.json({ data: { posts: { edges: [{ node: { dueAt: '2026-12-07T03:00:00Z' } }], pageInfo: { hasNextPage: false } } } });
   });
-  const sub = { ...main, account: 'sub' };
-  assert.equal((await publicationPlan(sub, env, {}, now)).dueAt, '2026-12-07T06:00:00.000Z');
-  assert.equal(aiInput[0].content, undefined);
-  assert.equal(aiInput[0].history[0].text, undefined);
-  assert.deepEqual(channels, ['sub-channel', 'sub-channel']);
+  assert.equal((await publicationPlan(main, env, {}, now)).dueAt, '2026-12-07T06:00:00.000Z');
+  assert.equal(aiInput[0].content, main.content);
+  assert.equal(aiInput[0].history[0].text, '過去の原稿');
+  assert.deepEqual(channels, ['main-channel', 'main-channel']);
   const countdown = await publicationPlan(main, env, { days: 3, date: '2026-12-20' }, now);
   assert.equal(countdown.dueAt.slice(0, 10), '2026-12-17');
   assert.equal(aiInput[1].content, main.content);
   numPosts = 2;
-  assert.equal((await publicationPlan(sub, env, {}, now)).dueAt, undefined);
+  assert.equal((await publicationPlan(main, env, {}, now)).dueAt, undefined);
   assert.equal(aiInput.length, 2);
 });

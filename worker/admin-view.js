@@ -5,7 +5,7 @@ export const h = value => String(value ?? '').replace(/[&<>"']/g, char => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
 })[char]);
 
-const label = account => account === 'sub' ? 'サブ' : 'メイン';
+const label = () => 'メイン';
 const statuses = {
   superseded: ['修正済み', 'neutral'], pending: ['承認待ち', 'waiting'], processing: ['予約処理中', 'waiting'],
   queued: ['Buffer登録済み', 'good'], scheduled: ['予約済み', 'good'], sending: ['公開処理中', 'waiting'],
@@ -145,7 +145,7 @@ export function materialsPage(materials, requests, nonce, openRequest = false) {
     return `<div class="recent"><span>${h(q.title)}<br><small>${open ? '募集中' : '締切済み'}｜${time(q.deadline)}｜提出 ${q.total} 件</small></span>
       ${open ? `<form action="/admin/requests/${h(q.id)}/close" method="post" data-confirm="この募集を締め切りますか？"><button>締め切る</button></form>` : ''}</div>`;
   }).join('')}</section>` : ''}
-  <section class="surface inset"><h2>届いた素材</h2>${materials.length ? materials.map(item => `<div class="recent"><span>${item.has_image ? '【画像あり】' : ''}${h(item.content || '画像のみ')}<br><small>${h(item.title || "自主提出")}｜提出者 ${h(item.author_id)}｜${item.status === 'new' ? '未確認' : '送信結果を要確認'}</small></span>${item.status === 'new' ? `<a class="button" href="/admin/compose?material=${h(item.id)}">投稿案を作る</a><form method="post" action="/admin/materials/${h(item.id)}/dismiss" data-confirm="素材を見送り、提出者にDiscordで通知しますか？"><button type="submit">見送る</button></form>` : ''}</div>`).join('') : '<p class="muted">確認待ちの素材はありません。メンバーが受付チャンネルで @xXbot に素材を送り、投稿先を選ぶとここに届きます。</p>'}</section>`;
+  <section class="surface inset"><h2>届いた素材</h2>${materials.length ? materials.map(item => `<div class="recent"><span>${item.has_image ? '【画像あり】' : ''}${h(item.content || '画像のみ')}<br><small>${h(item.title || "自主提出")}｜提出者 ${h(item.author_id)}｜${item.status === 'new' ? '未確認' : '送信結果を要確認'}</small></span>${item.status === 'new' ? `<a class="button" href="/admin/compose?material=${h(item.id)}">投稿案を作る</a><form method="post" action="/admin/materials/${h(item.id)}/dismiss" data-confirm="素材を見送り、提出者にDiscordで通知しますか？"><button type="submit">見送る</button></form>` : ''}</div>`).join('') : '<p class="muted">確認待ちの素材はありません。メンバーが受付チャンネルで @xXbot に素材を送り、「素材を送る」を押すとここに届きます。</p>'}</section>`;
 }
 
 export function compose({ id, events, eventId, kind, account, content, material, previous, rule, removeImage }) {
@@ -159,7 +159,6 @@ export function compose({ id, events, eventId, kind, account, content, material,
       <h2>1　投稿内容</h2>
       ${previous ? `<input type="hidden" name="previous" value="${h(previous.id)}">` : ''}
       <input type="hidden" name="id" value="${h(id)}"><input type="hidden" name="kind" value="${h(kind)}">${material ? `<input type="hidden" name="material" value="${h(material.id)}">` : ''}
-      <label>投稿先<select id="account" name="account"><option value="main">メイン</option><option value="sub"${account === 'sub' ? ' selected' : ''}>サブ</option></select></label>
       <label>対象イベント<select name="event">${eventOptions(events, eventId)}</select></label>
       ${material || previous ? '' : `<details class="template-picker"><summary>テンプレートから本文を作る</summary>
         <div class="actions"><label>種類<select id="template-kind">${Object.entries(TEMPLATES).map(([key, template]) => `<option value="${key}"${key === kind ? ' selected' : ''}>${template.title}</option>`).join('')}</select></label>
@@ -191,18 +190,16 @@ export function compose({ id, events, eventId, kind, account, content, material,
   </form>`;
 }
 
-export function postsPage(posts, account, status, offset) {
+export function postsPage(posts, status, offset) {
   return `${heading('投稿状況', 'DiscordとWebから送った申請を確認します。', primary('/admin/compose', '投稿を作る'))}
-  <form method="get" class="surface inset template-filter"><label>投稿先<select name="account">
-    ${[['', 'すべて'], ['main','メイン'], ['sub','サブ']].map(([value, name]) => `<option value="${value}"${account === value ? ' selected' : ''}>${name}</option>`).join('')}
-  </select></label><label>状態<select name="status">
+  <form method="get" class="surface inset template-filter"><label>状態<select name="status">
     ${[['','すべて'],['pending','承認待ち'],['queued','Buffer登録済み'],['issue','要対応'],['rejected','差し戻し']].map(([value, name]) => `<option value="${value}"${status === value ? ' selected' : ''}>${name}</option>`).join('')}
   </select></label><button type="submit">絞り込む</button></form>
   <section class="surface inset">${posts.length ? `<div class="post-list">${posts.map(post => `<a class="post-row" href="/admin/posts/${h(post.id)}">
     <span class="account">${label(post.account)}</span><span class="post-row-text">${h(post.content || '画像のみ')}</span>${badge(post)}
     <span class="muted">${post.status === 'pending' && post.error ? '原因と対処を確認 →' : post.status === 'unknown' ? 'Bufferで確認' : post.status === 'rejected' ? '差し戻し内容を確認 →' : post.status === 'pending' ? '申請内容を確認 →' : h(time(post.live?.sentAt ?? post.live?.dueAt))}</span></a>`).join('')}</div>` : '<p class="muted">該当する投稿はありません。</p>'}</section>
-  <div class="actions pagination">${offset ? `<a class="button" href="/admin/posts?${h(new URLSearchParams({ account, status, offset: Math.max(0, offset - 12) }))}">前へ</a>` : ''}
-  ${posts.length === 12 ? `<a class="button" href="/admin/posts?${h(new URLSearchParams({ account, status, offset: offset + 12 }))}">次へ</a>` : ''}</div>`;
+  <div class="actions pagination">${offset ? `<a class="button" href="/admin/posts?${h(new URLSearchParams({ status, offset: Math.max(0, offset - 12) }))}">前へ</a>` : ''}
+  ${posts.length === 12 ? `<a class="button" href="/admin/posts?${h(new URLSearchParams({ status, offset: offset + 12 }))}">次へ</a>` : ''}</div>`;
 }
 
 export function postDetail({ revisions, post, review, user, events, eventId, discordUrl, scheduleRule }) {

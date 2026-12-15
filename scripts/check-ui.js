@@ -12,7 +12,7 @@ const pages = {
   events: calendar({ month: '2030-10', today: '2030-10-01', events, canManage: true, counts: { waiting: 1, queued: 0, issue: 1, materials: 1 }, recent: [post] }),
   materials: materialsPage([{ id: '1', content: '会場写真', status: 'new', author_id: '12' }], [], '1'),
   compose: compose({ id: '2', account: 'main', content: '', events }),
-  posts: postsPage([post], '', '', 0),
+  posts: postsPage([post], '', 0),
   review: postDetail({ revisions: [], post, user, events: [] }),
   approve: postDetail({ revisions: [], post: { ...post, error: null }, review: {}, user, events })
 };
@@ -52,6 +52,7 @@ try {
       }
       const extra = await tab.evaluate(() => document.documentElement.scrollWidth - innerWidth);
       if (extra) failures.push(width + ' ' + key + ' horizontal overflow ' + extra);
+      assert.equal(await tab.locator('select[name=account]').count(), 0);
       if (key !== 'compose') continue;
       if (await tab.locator('[name=event]').count() !== 1) failures.push('Duplicate event field');
       const submit = tab.locator('#compose button[type=submit]');

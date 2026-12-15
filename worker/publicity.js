@@ -43,6 +43,10 @@ function fixedDate(fields) {
 const action = (op, id, label, style = 2) => button(`pr:${op}:${id}`, label, style);
 const select = (id, placeholder, options) => row({ type: 3, custom_id: id, placeholder, options });
 const back = id => row(action('inbox', id, '素材一覧へ'));
+const scheduleMenus = ['calendar', 'pick-day', 'pick-hour', 'auto-menu', 'count-menu', 'schedule-back'];
+const scheduleChoices = ['pick-minute', 'auto-preset', 'count-preset'];
+const localDate = (timestamp = Date.now()) => new Date(timestamp + 9 * 3600000).toISOString().slice(0,10);
+const weekday = date => '日月火水木金土'[new Date(date + 'T00:00:00Z').getUTCDay()];
 
 async function setup(db) {
   await publicityChannelsTable(db);
@@ -122,7 +126,7 @@ function preview(event, draftId, data, notice = '') {
   const buttons = [action('edit', draftId, '本文・画像を編集', 1)];
   if (data.image || data.missing) buttons.push(action('remove', draftId, '画像を外す'));
   buttons.push(action('dismiss', draftId, '見送る'));
-  const schedule = row(action('auto', draftId, '自動配置'), action('fixed', draftId, '日時指定'), action('count', draftId, '開催日から逆算'));
+  const schedule = row(action('auto-menu', draftId, '自動配置'), action('calendar', draftId, '日時指定'), action('count-menu', draftId, '開催日から逆算'));
   const components = [row(...buttons),schedule];
   if (ready && data.rule && !data.missing) components.push(row(action('submit', draftId, '承認に送る', 3)));
   components.push(back(event.id));
@@ -132,6 +136,84 @@ function preview(event, draftId, data, notice = '') {
       !ready && '本文か画像を確認してください。', data.plan || '予約方法を選んでください。'].filter(Boolean).join('\n'),
     embeds: [{ description: data.body || '（画像のみ）', image: data.image ? { url: data.image } : undefined }],
     components
+  };
+}
+
+function calendarMenu(id, month) {
+  const today = localDate();
+  const current = today.slice(0,7);
+  const target = /^\d{4}-(0[1-9]|1[0-2])$/.test(month ?? '') && month >= current ? month : current;
+  const [year,number] = target.split('-').map(Number);
+  const shift = offset => new Date(Date.UTC(year,number - 1 + offset,1)).toISOString().slice(0,7);
+  const monthLength = new Date(Date.UTC(year,number,0)).getUTCDate();
+  const days = Array.from({ length: monthLength }, (_,index) => {
+    const day = index + 1;
+    const value = target + '-' + twoDigits(String(day));
+    return { label: `${number}/${day}（${weekday(value)}）`, value };
+  }).filter(day => day.value >= today);
+  const controls = [];
+  const dates = [action('pick-day', id + ':' + today, '今日', 1),
+    action('pick-day', id + ':' + localDate(Date.now() + 86400000), '明日')];
+  if (target > current) dates.push(action('calendar', id + ':' + shift(-1), '前の月'));
+  dates.push(action('calendar', id + ':' + shift(1), '次の月'));
+  controls.push(row(...dates));
+  for (let offset = 0; offset < days.length; offset += 16) {
+    controls.push(select('pr:pick-day:' + id + ':' + offset, offset ? '月の後半から選ぶ' : '日付を選ぶ', days.slice(offset,offset + 16)));
+  }
+  controls.push(row(action('fixed',id,'日付と時刻を入力'),action('schedule-back',id,'投稿案に戻る')));
+  const firstWeekday = new Date(Date.UTC(year,number - 1,1)).getUTCDay();
+  const weeks = [];
+  for (let day = 1 - firstWeekday; day <= monthLength; day += 7) {
+    weeks.push(Array.from({ length: 7 }, (_,index) => {
+      const n = day + index;
+      return n < 1 || n > monthLength ? '  ' : String(n).padStart(2);
+    }).join(' '));
+  }
+  const grid = ['Su Mo Tu We Th Fr Sa', ...weeks].join('\n');
+  return { content: `**公開日を選ぶ**　${year}年${number}月（日本時間）\n\`\`\`\n${grid}\n\`\`\``,
+    components: controls };
+}
+
+function timeMenu(op,id,extra,selected) {
+  const date = op === 'pick-day' ? selected || extra : extra;
+  if (!jstInput(date + 'T00:00') || date < localDate()) fail('未来の日付を選んでください。');
+  const lower = date === localDate() ? new Date(Date.now() + 9 * 3600000).getUTCHours() : 0;
+  const backButtons = row(action('calendar',id + ':' + date.slice(0,7),'日付に戻る'),
+    action('schedule-back',id,'投稿案に戻る'));
+  const options = (first,last,suffix) => Array.from({ length: last-first+1 }, (_,index) => {
+    const value = twoDigits(String(index + first));
+    return { label: value + suffix, value };
+  });
+  if (op === 'pick-day') return { content: `**公開する時を選ぶ**　${date} JST`, components: [
+    select('pr:pick-hour:' + id + ':' + date, '時を選ぶ（24時間表記）', options(lower,23,'時')),backButtons
+  ] };
+  if (!/^(?:[01]\d|2[0-3])$/.test(selected ?? '')) fail('時刻を選び直してください。');
+  const stamp = date + 'T' + selected;
+  const quick = [0,15,30,45].map(minute => {
+    const value = twoDigits(String(minute));
+    return action('pick-minute',id + ':' + stamp + ':' + value,value + '分');
+  });
+  return { content: `**公開する分を選ぶ**　${date} ${selected}時 JST`, components: [
+    row(...quick),
+    ...[0,20,40].map(start => select('pr:pick-minute:' + id + ':' + stamp + ':' + start,
+      `${twoDigits(String(start))}〜${start+19}分から選ぶ`, options(start,start+19,'分'))),
+    row(action('pick-day',id + ':' + date,'時に戻る'),action('schedule-back',id,'投稿案に戻る'))
+  ] };
+}
+
+function scheduleMenu(op,id,event,data,extra,selected) {
+  if (op === 'schedule-back') return preview(event,id,data);
+  if (op === 'calendar') return calendarMenu(id,extra);
+  if (op === 'pick-day' || op === 'pick-hour') return timeMenu(op,id,extra,selected);
+  const automatic = op === 'auto-menu';
+  return {
+    content: automatic ? '**空き枠を探す期間を選ぶ**' : `**開催の何日前に公開しますか**　開催日 ${event.event_date}\n選んだ日の18:00 JSTに公開します。`,
+    components: [
+      automatic ? row(action('auto-preset',id + ':1','今から24時間',1),action('auto-preset',id + ':3','今から3日間')) :
+        row(...[1,3,7].map(days => action('count-preset',id + ':' + days,days + '日前'))),
+      row(action(automatic ? 'auto' : 'count',id,automatic ? '開始と期限を入力' : '日数を入力'),
+        action('schedule-back',id,'投稿案に戻る'))
+    ]
   };
 }
 
@@ -179,7 +261,7 @@ async function plan(op, fields, event, env, services) {
   }
   rule.startAt = fields.start ? parseDate(fields.start) : new Date().toISOString();
   if (!rule.startAt) fail('開始日時を確認してください。' + dateHint);
-  rule.endAt = fields.end ? parseDate(fields.end) : new Date(Date.parse(rule.startAt) + 86400000).toISOString();
+  rule.endAt = fields.end ? parseDate(fields.end) : new Date(Date.parse(rule.startAt) + (fields.duration ?? 1) * 86400000).toISOString();
   if (!rule.endAt) fail('期限を確認してください。' + dateHint);
   const { issue, slot } = await checkWindow(env, services, rule.startAt, rule.endAt);
   if (issue) fail(issue);
@@ -212,7 +294,7 @@ async function submit(i, env, services, event, draft, data) {
   return { content: result.duplicate ? 'この素材は申請済みです。' : `「${event.name}」の投稿案を承認チャンネルへ送りました。`, components: [back(event.id)] };
 }
 
-async function handle(i, env, services, op, id, extra) {
+async function handle(i, env, services, op, id, extra, detail) {
   const db = env.DB;
   if (op === 'events') {
     await services.eventsTable(db);
@@ -222,7 +304,7 @@ async function handle(i, env, services, op, id, extra) {
   const owner = i.member.user.id;
   const selected = i.data.values?.[0];
   const usesDraft = ['edit','remove','dismiss','confirm','auto','fixed','count','submit'].includes(op) ||
-    (op.startsWith('save-') && op !== 'save-request');
+    scheduleMenus.includes(op) || scheduleChoices.includes(op) || (op.startsWith('save-') && op !== 'save-request');
   let draft;
   if (usesDraft) {
     draft = await db.prepare('SELECT * FROM publicity_drafts WHERE id=? AND owner_id=? AND channel_id=? AND expires>?')
@@ -283,6 +365,7 @@ async function handle(i, env, services, op, id, extra) {
   const material = await db.prepare(`SELECT m.* ${source} AND m.id=?`).bind(event.id,materialId).first();
   if (!material) fail('処理済みか別のイベントの素材です。素材一覧を更新してください。');
   const data = draft ? JSON.parse(draft.data) : { body: material.content, date: event.event_date };
+  if (scheduleMenus.includes(op)) return scheduleMenu(op,id,event,data,extra,selected);
   if (!draft && material.has_image) {
     try { data.image = (await materialImageUrls(env,services,material))[0]; }
     catch { data.missing = true; }
@@ -313,9 +396,22 @@ async function handle(i, env, services, op, id, extra) {
       delete data.missing;
     }
   }
-  if (['save-auto','save-fixed','save-count'].includes(op)) {
+  if (['save-auto','save-fixed','save-count',...scheduleChoices].includes(op)) {
     try {
-      Object.assign(data,await plan(op.slice(5),modalFields(i.data.components),event,env,services));
+      let mode = op.slice(5);
+      let fields = modalFields(i.data.components);
+      if (op === 'pick-minute') {
+        mode = 'fixed';
+        fields = { fixed: `${extra}:${selected || detail}` };
+      } else if (op === 'auto-preset') {
+        if (!['1','3'].includes(extra)) fail('期間を選び直してください。');
+        mode = 'auto';
+        fields = { duration: Number(extra) };
+      } else if (op === 'count-preset') {
+        mode = 'count';
+        fields = { days: extra };
+      }
+      Object.assign(data,await plan(mode,fields,event,env,services));
     } catch (error) {
       if (!(error instanceof AdminError)) throw error;
       return preview(event,id,{ ...data, rule: null, plan: '' },error.message);
@@ -332,7 +428,7 @@ async function handle(i, env, services, op, id, extra) {
 }
 
 export async function publicity(i,env,ctx,services) {
-  const [,op,id,extra] = i.data.custom_id.split(':');
+  const [,op,id,extra,detail] = i.data.custom_id.split(':');
   const privateReply = content => ({ type: 4, data: { content, flags: 64, allowed_mentions: { parse: [] } } });
   const role = env.DISCORD_WEB_MANAGER_ROLE_ID?.trim() || env.DISCORD_APPROVER_ROLE_ID;
   if (!role || !i.member?.roles?.includes(role)) return privateReply('広報担当ロールが必要です。');
@@ -348,7 +444,7 @@ export async function publicity(i,env,ctx,services) {
       return { type: 9, data: result.modal };
     } catch (error) { return privateReply(errorMessage(error)); }
   }
-  ctx.waitUntil(handle(i,env,services,op,id,extra)
+  ctx.waitUntil(handle(i,env,services,op,id,extra,detail)
     .catch(error => ({ content: errorMessage(error) }))
     .then(payload => services.editMessage(i,payload))
     .catch(error => console.warn('Publicity reply failed',error.name)));

@@ -322,8 +322,9 @@ test('承認時はDiscordの画像を取得し、Bufferのアップロード結�
     DISCORD_GUILD_ID: '123', DISCORD_APPROVER_ROLE_ID: '7',
     BUFFER_ORGANIZATION_ID: 'org', BUFFER_API_KEY: 'test-key', BUFFER_MAIN_CHANNEL_ID: 'main-channel',
     DB: {
-      prepare: () => ({
-        bind: () => ({ first: async () => ({ id: '10', account: 'main', content: '画像のテスト' }), run: async () => {} })
+      prepare: sql => ({
+        run: async () => {},
+        bind: () => ({ first: async () => sql.includes('post_schedule_rules') ? null : ({ id: '10', account: 'main', content: '画像のテスト' }), run: async () => {} })
       })
     }
   };
@@ -362,8 +363,10 @@ test('投稿先の設定が不足している場合、承認をやり直せる',
     DISCORD_GUILD_ID: '123', DISCORD_APPROVER_ROLE_ID: '7', BUFFER_API_KEY: 'key',
     DB: {
       prepare: sql => ({
+        run: async () => {},
         bind: () => ({
           first: async () => {
+            if (sql.includes('post_schedule_rules')) return null;
             if (status !== 'pending') return null;
             status = 'processing';
             return { id: '10', account: 'sub', content: 'テスト' };

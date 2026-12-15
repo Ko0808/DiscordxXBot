@@ -1,4 +1,6 @@
-# 広報ノート（ローカルお試し版）
+# 広報ノート
+
+Discord・Cloudflare Worker・Bufferを使う広報管理の設定と使い方は [DISCORD_SETUP.md](DISCORD_SETUP.md) を参照してください。以下は別途用意されたローカルお試し画面の説明です。
 
 Discordを入口にしたメイン・サブXアカウントの広報支援システム。現在は操作の確認を目的としたローカル版です。
 

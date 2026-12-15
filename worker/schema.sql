@@ -41,3 +41,20 @@ CREATE TABLE IF NOT EXISTS web_templates (
   kind TEXT PRIMARY KEY,
   body TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS materials (
+  id TEXT PRIMARY KEY,
+  author_id TEXT NOT NULL,
+  channel_id TEXT NOT NULL,
+  account TEXT NOT NULL,
+  content TEXT NOT NULL,
+  has_image INTEGER NOT NULL DEFAULT 0,
+  attachment_id TEXT,
+  status TEXT NOT NULL DEFAULT 'new',
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS post_schedule_rules (
+  post_id TEXT PRIMARY KEY REFERENCES posts(id) ON DELETE CASCADE,
+  mode TEXT NOT NULL, start_at TEXT, end_at TEXT, fixed_at TEXT, days_before INTEGER
+);

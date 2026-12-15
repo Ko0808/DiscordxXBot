@@ -12,7 +12,7 @@ export function card(heading, detail, { controls = [], image, accent } = {}) {
 }
 
 export function intakePrompt(messageId, authorId) {
-  return card('投稿先を選ぶ', '投稿者本人が選択すると、原稿をチェックして承認に送ります。', {
+  return card('広報に素材を送る', '公開に必要な許可を確認したうえで投稿先を選んでください。広報担当が内容を確認します。', {
     controls: [row(
       button(`intake:main:${messageId}:${authorId}`, 'メイン', 1),
       button(`intake:sub:${messageId}:${authorId}`, 'サブ', 1)

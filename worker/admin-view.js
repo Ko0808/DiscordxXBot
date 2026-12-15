@@ -30,6 +30,7 @@ function time(value) {
 const primary = (href, name) => `<a class="button primary" href="${h(href)}">${h(name)}</a>`;
 const nav = [
   ['/admin', 'イベント計画', 'events'],
+  ['/admin/materials', '素材を確認', 'materials'],
   ['/admin/compose', '投稿を作る', 'compose'],
   ['/admin/posts', '投稿状況', 'posts'],
   ['/admin/templates', 'テンプレート', 'templates']
@@ -123,25 +124,38 @@ function eventOptions(events, selected) {
     `<option value="${h(event.id)}"${event.id === selected ? ' selected' : ''}>${h(event.event_date)}  ${h(event.name)}</option>`).join('');
 }
 
-export function compose({ id, events, eventId, kind, account, content }) {
+export function materialsPage(materials) {
+  return `${heading('素材を確認', 'メンバーから届いた素材を確認し、投稿案を作ります。')}
+  <section class="surface inset">${materials.length ? materials.map(item => `<div class="recent"><span>${h(item.content || '画像のみ')}<br><small>提出者 ${h(item.author_id)}｜${item.status === 'new' ? '未確認' : '送信結果を要確認'}</small></span>${item.status === 'new' ? `<a class="button" href="/admin/compose?material=${h(item.id)}">投稿案を作る</a><form method="post" action="/admin/materials/${h(item.id)}/dismiss" data-confirm="この素材を見送りますか？"><button type="submit">見送る</button></form>` : ''}</div>`).join('') : '<p class="muted">素材はまだありません。</p>'}</section>`;
+}
+
+export function compose({ id, events, eventId, kind, account, content, material }) {
   return `${heading('投稿を作る', '本文と画像を確認して、承認チャンネルに送ります。')}
-  <form class="surface inset template-filter" action="/admin/compose" method="get">
+  ${material ? '' : `<form class="surface inset template-filter" action="/admin/compose" method="get">
     <label>テンプレート<select name="kind"><option value="">自由投稿</option>${Object.entries(TEMPLATES).map(([key, template]) => `<option value="${key}"${key === kind ? ' selected' : ''}>${template.title}</option>`).join('')}</select></label>
     <label>対象イベント<select name="event">${eventOptions(events, eventId)}</select></label>
     <button type="submit">本文に反映</button>
-  </form>
+  </form>`}
   <div class="compose">
     <form id="compose" class="surface inset form" method="post" action="/admin/compose" enctype="multipart/form-data">
-      <input type="hidden" name="id" value="${h(id)}"><input type="hidden" name="kind" value="${h(kind)}"><input type="hidden" name="event" value="${h(eventId)}">
+      <input type="hidden" name="id" value="${h(id)}"><input type="hidden" name="kind" value="${h(kind)}">${material ? `<input type="hidden" name="material" value="${h(material.id)}">` : ''}
       <label>投稿先<select id="account" name="account"><option value="main">メイン</option><option value="sub"${account === 'sub' ? ' selected' : ''}>サブ</option></select></label>
+      <label>対象イベント<select name="event">${eventOptions(events, eventId)}</select></label>
       <label>本文<textarea id="compose-text" name="content" maxlength="1500" rows="9" placeholder="Xに公開する文章を入力">${h(content)}</textarea></label>
       <p class="muted" id="length" aria-live="polite">送信時にXの文字数を確認します。</p>
-      <label>画像 <span class="muted">JPEG・PNGを1枚、5 MBまで</span><input id="compose-image" name="image" type="file" accept=".jpg,.jpeg,.png,image/png,image/jpeg"></label>
+      <label>画像 <span class="muted">JPEG・PNGを1枚、5 MBまで${material?.has_image ? '。選択すると素材の画像を差し替えます' : ''}</span><input id="compose-image" name="image" type="file" accept=".jpg,.jpeg,.png,image/png,image/jpeg"></label>
+      ${material?.has_image ? `<label><input type="checkbox" name="remove_image" value="1"> 素材の画像を使用しない</label>` : ''}
+      <label>予約方法<select name="schedule_mode"><option value="auto">空き時間に自動配置</option><option value="fixed">日時指定</option><option value="countdown">イベント開催日から逆算</option></select></label>
+      <p class="muted">日時は日本時間です。自動配置は開始・期限、日時指定は指定日時、逆算は日数を入力してください。</p>
+      <label data-schedule="auto">投稿可能な開始日時<input type="datetime-local" name="start_at"></label>
+      <label data-schedule="auto">投稿期限<input type="datetime-local" name="end_at"></label>
+      <label data-schedule="fixed">指定日時<input type="datetime-local" name="fixed_at"></label>
+      <label data-schedule="countdown">開催何日前か<input type="number" name="days_before" min="1" max="365"></label>
       <div class="actions"><button class="primary" type="submit">承認に送る</button><a class="button" href="/admin/posts">投稿状況</a></div>
     </form>
     <section class="surface inset preview" aria-labelledby="preview-title"><h2 id="preview-title">投稿プレビュー</h2>
       <p id="preview-account" class="preview-account">${label(account)}</p><p id="preview-text" class="post-body">${h(content || '入力した本文がここに表示されます。')}</p>
-      <img id="preview-image" hidden alt="添付した投稿画像">
+      <img id="preview-image" ${material?.has_image ? `src="/admin/materials/${h(material.id)}/image"` : 'hidden'} alt="添付した投稿画像">
     </section>
   </div>`;
 }
@@ -160,7 +174,7 @@ export function postsPage(posts, account, status, offset) {
   ${posts.length === 12 ? `<a class="button" href="/admin/posts?${h(new URLSearchParams({ account, status, offset: offset + 12 }))}">次へ</a>` : ''}</div>`;
 }
 
-export function postDetail({ post, review, user, events, eventId, discordUrl }) {
+export function postDetail({ post, review, user, events, eventId, discordUrl, scheduleRule }) {
   return `${heading(`${label(post.account)}の投稿申請`, '公開予定と承認内容を確認します。')}
   <div class="compose">
     <article class="surface inset"><div class="section-heading"><h2>投稿内容</h2>${badge(post)}</div>
@@ -169,6 +183,7 @@ export function postDetail({ post, review, user, events, eventId, discordUrl }) 
     ${discordUrl ? `<p><a class="text-link" href="${h(discordUrl)}">Discordの承認カードを開く</a></p>` : ''}</article>
     <section class="surface inset form"><h2>確認と承認</h2>
       ${post.live ? `<dl><dt>公開予定・公開時刻</dt><dd>${h(time(post.live.sentAt ?? post.live.dueAt))}</dd></dl>` : ''}
+      ${scheduleRule ? `<p>予約方法：${h(scheduleRule.mode === 'auto' ? `自動配置 ${time(scheduleRule.start_at)} 〜 ${time(scheduleRule.end_at)}` : scheduleRule.mode === 'fixed' ? `日時指定 ${time(scheduleRule.fixed_at)}` : `イベントの${scheduleRule.days_before}日前 18:00 JST`)}</p>` : ''}
       ${post.status === 'pending' && post.error ? `<p class="notice">${h(post.error)}</p>` : ''}
       ${post.status === 'rejected' && post.error?.startsWith('review:') ? `<p class="notice">差し戻し理由　${h(post.error.slice(7))}</p>` : ''}
       ${user.approver && post.status === 'pending' ? `<form method="post" class="form">

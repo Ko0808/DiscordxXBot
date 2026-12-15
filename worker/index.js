@@ -4,8 +4,10 @@ import {
   templateButtons, templateForm, templateText, templateEditForm, templatePreview
 } from './event-ui.js';
 import { COMPONENTS_V2, adminLink, card, discordAccount, panelHome, panelLauncher, reviewCard } from './discord-ui.js';
-import { bufferQuery, countdownDate, countdownDays, displayTime, eventDateFromInput, publicationPlan } from './scheduling.js';
+import { bufferQuery, channelPosts, countdownDate, countdownDays, displayTime, eventDateFromInput, publicationPlan } from './scheduling.js';
+import { selectAvailableSlot } from './slot-planner.js';
 import { handleAdmin } from './admin.js';
+import { saveMaterial } from './materials.js';
 import { AdminError, adminOrigin } from './admin-auth.js';
 
 const X_POST_LIMIT = 280;
@@ -218,6 +220,10 @@ const eventLinksTable = db => db.prepare(`CREATE TABLE IF NOT EXISTS post_event_
 const bookingSlotsTable = db => db.prepare(`CREATE TABLE IF NOT EXISTS post_booking_slots (
   post_id TEXT PRIMARY KEY REFERENCES posts(id) ON DELETE CASCADE, account TEXT NOT NULL, due_at TEXT NOT NULL,
   UNIQUE (account, due_at)
+)`).run();
+const scheduleRulesTable = db => db.prepare(`CREATE TABLE IF NOT EXISTS post_schedule_rules (
+  post_id TEXT PRIMARY KEY REFERENCES posts(id) ON DELETE CASCADE,
+  mode TEXT NOT NULL, start_at TEXT, end_at TEXT, fixed_at TEXT, days_before INTEGER
 )`).run();
 
 async function installPanel(interaction, env) {
@@ -457,31 +463,25 @@ async function submitMention(interaction, env, { account, sourceId, author }) {
     const attachments = message.attachments ?? [];
     if (attachments.length > 1) return finish('画像は1枚までです。元の投稿を編集して、もう一度投稿先を選んでください。');
     if (!content && !attachments.length) return finish('本文または画像を元の投稿に追加してください。');
-    if (content) {
-      const { weightedLength, valid } = twitterText.parseTweet(content);
-      if (!valid) return finish(`本文の文字数や記号を確認してください（Xの文字数 ${weightedLength} / ${X_POST_LIMIT}）。修正後、同じボタンを使えます。`);
-    }
-    let imageFile;
     if (attachments.length) {
       const image = attachments[0];
+      if (!/^\d{1,22}$/.test(image.id ?? '')) return finish('画像の識別情報を確認できません。画像を送り直してください。');
       const issue = attachmentImageError(image);
       if (issue) return finish(issue[1]);
-      if (!env.BUFFER_ORGANIZATION_ID?.trim()) return finish('画像投稿のBuffer設定が完了していません。');
       const urls = [...new Set([discordImageUrl(image.url), discordImageUrl(image.proxy_url)].filter(Boolean))];
       try {
-        imageFile = await downloadDiscordImage(urls);
+        await downloadDiscordImage(urls);
       } catch (error) {
         return finish(error.message);
       }
     }
-    const result = await sendForApproval(env, { id: sourceId, author, account, content, imageFile, preview: true, v2: true });
-    if (result.duplicate) return finish('この投稿はすでに申請済みか、送信中です。');
-    if (result.error) return finish(result.error);
-    await finish(`${discordAccount(account)}への投稿を承認チャンネルに送りました。`);
+    const saved = await saveMaterial(env.DB, { id: sourceId, author, channel: interaction.channel_id, account, content, attachmentId: attachments[0]?.id });
+    if (!saved) return finish('この素材はすでに受付済みです。');
+    await finish('素材を受け付けました。広報担当者が内容を確認します。');
     await fetch(`https://discord.com/api/v10/channels/${interaction.channel_id}/messages/${interaction.message.id}`, {
       method: 'PATCH', redirect: 'manual', signal: AbortSignal.timeout(3000),
       headers: { authorization: `Bot ${env.DISCORD_BOT_TOKEN.trim()}`, 'content-type': 'application/json' },
-      body: JSON.stringify(card(`申請済み｜${discordAccount(account)}`, '承認担当者の確認を待っています。'))
+      body: JSON.stringify(card('素材を受付済み', '広報担当者の確認を待っています。'))
     }).catch(() => {});
   } catch (error) {
     console.error('Mention submission failed', sourceId, error.message);
@@ -489,7 +489,7 @@ async function submitMention(interaction, env, { account, sourceId, author }) {
   }
 }
 
-async function sendForApproval(env, { id, author, account, content, imageUrl, imageFile, preview = false, v2 = false, eventId, kind }) {
+async function sendForApproval(env, { id, author, account, content, imageUrl, imageFile, preview = false, v2 = false, eventId, kind, scheduleRule }) {
   const countdown = v2 ? await resolveCountdown(env, { id, account, content }, eventId) : null;
   const insert = env.DB.prepare('INSERT INTO posts (id, account, content, status, author_id) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING RETURNING id');
   const post = insert.bind(id, account, content, 'pending', author);
@@ -504,13 +504,18 @@ async function sendForApproval(env, { id, author, account, content, imageUrl, im
     saved = await post.first();
   }
   if (!saved) return { duplicate: true };
+  if (scheduleRule) {
+    await scheduleRulesTable(env.DB);
+    await env.DB.prepare('INSERT INTO post_schedule_rules (post_id, mode, start_at, end_at, fixed_at, days_before) VALUES (?, ?, ?, ?, ?, ?)')
+      .bind(id, scheduleRule.mode, scheduleRule.startAt, scheduleRule.endAt, scheduleRule.fixedAt, scheduleRule.daysBefore).run();
+  }
 
   const filename = imageFile && `post.${imageFile.extension}`;
   const embedUrl = filename ? `attachment://${filename}` : imageUrl;
   const payload = v2 ? {
     ...reviewCard({
-      id, author, account, content, image: embedUrl, schedule: schedulePreview(countdown),
-      needsEvent: countdown.days > 0 && !countdown.date
+      id, author, account, content, image: embedUrl, schedule: !scheduleRule ? schedulePreview(countdown) : scheduleRule.mode === 'auto' ? `自動配置｜${displayTime(scheduleRule.startAt)}〜${displayTime(scheduleRule.endAt)} JST` : scheduleRule.mode === 'fixed' ? `日時指定｜${displayTime(scheduleRule.fixedAt)} JST` : `イベント開催${scheduleRule.daysBefore}日前・18時 JST`,
+      needsEvent: !scheduleRule && countdown.days > 0 && !countdown.date
     }),
     nonce: id, enforce_nonce: true, allowed_mentions: { parse: [] }
   } : {
@@ -683,9 +688,30 @@ async function processApproval(interaction, post, env, imageUrls, edit) {
   let plan;
   try {
     countdown = await resolveCountdown(env, post);
-    plan = await publicationPlan(post, env, countdown);
+    await scheduleRulesTable(env.DB);
+    const rule = await env.DB.prepare('SELECT mode, start_at, end_at, fixed_at, days_before FROM post_schedule_rules WHERE post_id = ?').bind(post.id).first();
+    if (!rule) plan = await publicationPlan(post, env, countdown);
+    else if (rule.mode === 'fixed') plan = Date.parse(rule.fixed_at) > Date.now() ? { dueAt: rule.fixed_at, reason: '日時指定' } : { issue: '指定日時が過ぎています。' };
+    else if (rule.mode === 'countdown') {
+      await eventLinksTable(env.DB);
+      const event = await env.DB.prepare('SELECT e.event_date AS date FROM events e JOIN post_event_links l ON l.event_id = e.id WHERE l.post_id = ?').bind(post.id).first();
+      if (!event?.date) plan = { issue: '対象イベントを確認してください。' };
+      else {
+        const dueAt = countdownDate({ date: event.date, days: rule.days_before });
+        plan = Date.parse(dueAt) > Date.now() ? { dueAt, reason: '開催日から逆算・18時' } : { issue: '逆算した日時が過ぎています。' };
+      }
+    } else if (rule.mode === 'auto') {
+      if (!env.BUFFER_ORGANIZATION_ID?.trim()) throw new Error('Missing Buffer organization');
+      const [remote, local] = await Promise.all([
+        channelPosts(env, channel.trim(), false, AbortSignal.timeout(5500)),
+        (async () => { await bookingSlotsTable(env.DB); return env.DB.prepare('SELECT due_at FROM post_booking_slots WHERE account = ? AND post_id <> ?').bind(post.account, post.id).all(); })()
+      ]);
+      const dueAt = selectAvailableSlot({ now: Date.now(), earliest: rule.start_at, latest: rule.end_at,
+        occupied: [...remote.map(item => item.dueAt), ...local.results.map(item => item.due_at)] });
+      plan = dueAt ? { dueAt, reason: '既存投稿との間隔を確保' } : { issue: '投稿期限までに空き枠がありません。' };
+    } else plan = { issue: '予約方法を確認してください。' };
   } catch (error) {
-    await env.DB.prepare("UPDATE posts SET status = 'pending' WHERE id = ? AND status = 'processing'").bind(post.id).run();
+    await env.DB.prepare("UPDATE posts SET status = 'pending', error = ? WHERE id = ? AND status = 'processing'").bind('予約日時を確認できません。Bufferの予定と設定を確認して再試行してください。', post.id).run();
     console.error('Schedule preparation failed', post.id, error.name);
     await edit(interaction.message?.flags & COMPONENTS_V2
       ? { flags: COMPONENTS_V2, components: [{ type: 10, content: '予約日時の計算に失敗しました。もう一度承認してください。' }, ...interaction.message.components] }
@@ -697,7 +723,7 @@ async function processApproval(interaction, post, env, imageUrls, edit) {
     const controls = countdown.days > 0 && !countdown.date ? [row(
       button(`schedule:pick:${post.id}`, 'イベントを選ぶ', 1),
       button(`reject:${post.id}`, '差し戻す', 4)
-    )] : [row(button(`reject:${post.id}`, '差し戻す', 4))];
+    )] : [row(button(`approve:${post.id}${imageUrls.length ? ':image' : ''}`, 'もう一度予約する', 1), button(`reject:${post.id}`, '差し戻す', 4))];
     await editDecisionMessage(interaction, `公開日時の確認が必要です。\n${plan.issue}`, post.content, controls, edit);
     return;
   }
@@ -796,7 +822,7 @@ async function webDecision(env, { id, status, reason, eventId }) {
 export default { async fetch(request, env, ctx) {
   const path = new URL(request.url).pathname;
   if (path === '/admin' || path.startsWith('/admin/')) {
-    return handleAdmin(request, env, { sendForApproval, webReview, webDecision, eventsTable, eventLinksTable, imageFileFromBytes });
+    return handleAdmin(request, env, { sendForApproval, webReview, webDecision, eventsTable, eventLinksTable, imageFileFromBytes, downloadDiscordImage, discordImageUrl });
   }
   if (request.method !== 'POST' || path !== '/interactions') return new Response('Not found', { status: 404 });
   const raw = await request.arrayBuffer();

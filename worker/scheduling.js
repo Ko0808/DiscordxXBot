@@ -52,7 +52,7 @@ export async function bufferQuery(env, query, variables, signal = AbortSignal.ti
   return payload.data;
 }
 
-async function channelPosts(env, channelId, published, signal) {
+export async function channelPosts(env, channelId, published, signal) {
   const fields = published ? 'text sentAt metricsUpdatedAt metrics { type value }' : 'dueAt';
   const scan = await bufferQuery(env, `query SchedulePosts($org: OrganizationId!, $channel: ChannelId!) {
     posts(first: 50, input: { organizationId: $org, filter: { channelIds: [$channel], status: [${published ? 'sent' : 'scheduled'}] } }) {
@@ -61,7 +61,7 @@ async function channelPosts(env, channelId, published, signal) {
     }
   }`, { org: env.BUFFER_ORGANIZATION_ID.trim(), channel: channelId }, signal);
   const posts = scan.posts;
-  if (!posts || (!published && posts.pageInfo?.hasNextPage)) throw new Error('Buffer channel schedule is incomplete');
+  if (!posts || (!published && posts.pageInfo?.hasNextPage !== false)) throw new Error('Buffer channel schedule is incomplete');
   return posts.edges.map(edge => edge.node);
 }
 

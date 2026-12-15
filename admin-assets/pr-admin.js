@@ -4,6 +4,18 @@ if (form) {
   const image = document.querySelector('#compose-image');
   const account = document.querySelector('#account');
   const count = document.querySelector('#length');
+  const removeImage = form.querySelector('[name="remove_image"]');
+  const previewImage = document.querySelector('#preview-image');
+  const originalImage = previewImage.getAttribute('src');
+  const scheduleMode = form.querySelector('[name="schedule_mode"]');
+  function updateSchedule() {
+    for (const group of form.querySelectorAll('[data-schedule]')) {
+      group.hidden = group.dataset.schedule !== scheduleMode.value;
+      group.querySelector('input').required = !group.hidden;
+    }
+  }
+  scheduleMode.addEventListener('change', updateSchedule);
+  updateSchedule();
   let previewUrl;
   let lastChecked;
 
@@ -28,18 +40,24 @@ if (form) {
   text.addEventListener('input', updatePreview);
   text.addEventListener('blur', countText);
   account.addEventListener('change', updatePreview);
-  image.addEventListener('change', () => {
+  function updateImage() {
     if (previewUrl) URL.revokeObjectURL(previewUrl);
-    const preview = document.querySelector('#preview-image');
+    previewUrl = undefined;
     const file = image.files[0];
-    preview.hidden = !file;
     if (file) {
       previewUrl = URL.createObjectURL(file);
-      preview.src = previewUrl;
+      previewImage.src = previewUrl;
+      previewImage.hidden = false;
+    } else if (originalImage && !removeImage?.checked) {
+      previewImage.src = originalImage;
+      previewImage.hidden = false;
     } else {
-      preview.removeAttribute('src');
+      previewImage.hidden = true;
+      previewImage.removeAttribute('src');
     }
-  });
+  }
+  image.addEventListener('change', updateImage);
+  removeImage?.addEventListener('change', updateImage);
   countText();
 }
 

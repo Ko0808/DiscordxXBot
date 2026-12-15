@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { intakePrompt } from '../worker/discord-ui.js';
 import worker from '../worker/index.js';
 
-test('メンションで選んだ投稿だけを承認に回し、承認後にカウントダウンの日時を予約する', async t => {
+test('メンションした本人の素材だけを広報の確認待ちに保存する', async t => {
   const database = new DatabaseSync(':memory:');
   t.after(() => database.close());
   database.exec(readFileSync(new URL('../worker/schema.sql', import.meta.url), 'utf8'));
@@ -33,7 +33,7 @@ test('メンションで選んだ投稿だけを承認に回し、承認後に�
   const mockedFetch = t.mock.method(globalThis, 'fetch', async (url, options) => {
     if (url === 'https://discord.com/api/v10/channels/100/messages/300') return Response.json({
       id: '300', author: { id: '789' }, content: '<@456> 試食会まであと3日！',
-      attachments: [{ url: image, filename: 'photo.png', size: png.length, content_type: 'image/png' }]
+      attachments: [{ id: '303', url: image, filename: 'photo.png', size: png.length, content_type: 'image/png' }]
     });
     if (url === image) return new Response(png);
     if (url === 'https://discord.com/api/v10/channels/200/messages') {
@@ -75,22 +75,13 @@ test('メンションで選んだ投稿だけを承認に回し、承認後に�
 
   assert.deepEqual(await interact(picker), { type: 5, data: { flags: 64 } });
   await interact({ ...picker, id: '401', data: { custom_id: sub.custom_id } });
-  assert.equal(calls.review.length, 1);
+  assert.equal(calls.review.length, 0);
   assert.equal(calls.buffer.length, 0);
-  const review = calls.review[0];
-  assert.match(review.components[0].components[1].content, /2035-12-17/);
-  assert.doesNotMatch(review.components[0].components[1].content, /<@456>/);
-  const controls = review.components[0].components.at(-1).components;
-  assert.deepEqual(await interact({
-    channel_id: '200', data: { custom_id: controls[0].custom_id }, member: { roles: ['7'], user: { id: '790' } },
-    message: { ...review, attachments: [{ filename: 'post.png', url: image }] }
-  }), { type: 6 });
-  assert.deepEqual(calls.buffer, [{
-    channelId: 'main', text: '試食会まであと3日！', schedulingType: 'automatic',
-    mode: 'customScheduled', dueAt: '2035-12-17T09:00:00.000Z', assets: [{ image: { id: 'asset-1' } }]
-  }]);
-  assert.equal(calls.reply.flags, 32768);
-  assert.equal(database.prepare('SELECT status FROM posts WHERE id = ?').get('300').status, 'queued');
+  const saved = database.prepare('SELECT * FROM materials WHERE id = ?').get('300');
+  assert.equal(saved.status, 'new');
+  assert.equal(saved.account, 'main');
+  assert.equal(saved.attachment_id, '303');
+  assert.equal(saved.content, '試食会まであと3日！');
   const panel = await interact({ data: { custom_id: 'panel:open' }, member: { user: { id: '789' } } });
   assert.equal(panel.data.flags, 64);
   assert.deepEqual(panel.data.components[0].components.map(item => item.label), ['イベント', 'テンプレート', '投稿状況']);

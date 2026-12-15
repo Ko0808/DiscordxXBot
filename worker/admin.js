@@ -2,7 +2,8 @@ import twitterText from 'twitter-text';
 import { AdminError, adminOrigin, beginLogin, completeLogin, redirectTo, signedInMember, signOut } from './admin-auth.js';
 import { bufferQuery, countdownDays, eventDateFromInput, localDate } from './scheduling.js';
 import { TEMPLATES } from './event-ui.js';
-import { calendar, compose, entrance, eventDetail, eventForm, h, page, postDetail, postsPage, templatesPage } from './admin-view.js';
+import { calendar, compose, entrance, eventDetail, eventForm, h, page, postDetail, postsPage, templatesPage, materialsPage } from './admin-view.js';
+import { materialsTable } from './materials.js';
 
 const numeric = value => typeof value === 'string' && /^\d{1,22}$/.test(value);
 const newId = () => ((BigInt(Date.now()) << 24n) | BigInt(crypto.getRandomValues(new Uint32Array(1))[0] & 0xffffff)).toString();
@@ -13,6 +14,12 @@ const NOTICES = {
   already: 'この申請は送信済みです。', deleted: 'イベントを削除しました。', decision: '最新の状態を表示しています。'
 };
 const templateTable = db => db.prepare('CREATE TABLE IF NOT EXISTS web_templates (kind TEXT PRIMARY KEY, body TEXT NOT NULL)').run();
+const jstInput = value => {
+  if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(value)) return null;
+  const parsed = Date.parse(value + ':00+09:00');
+  if (!Number.isFinite(parsed) || new Date(parsed + 9 * 3600000).toISOString().slice(0, 16) !== value) return null;
+  return new Date(parsed).toISOString();
+};
 
 function roleAllowed(user) {
   return user.approver || user.manager ? 1 : 0;
@@ -118,20 +125,57 @@ async function showCompose(env, services, user, given, notice, code) {
     ? fillTemplate((await templates(env.DB)).find(item => item.kind === kind).body, events.find(event => event.id === eventId))
     : '';
   return page({ title: '投稿を作る', user, tab: 'compose', notice, issue: Boolean(notice), status: code,
-    main: compose({ id, events, eventId, kind, account, content: given.content ?? initial }) });
+    main: compose({ id, events, eventId, kind, account, material: given.material, content: given.content ?? initial }) });
+}
+
+async function materialImage(env, services, material) {
+  const response = await fetch(`https://discord.com/api/v10/channels/${material.channel_id}/messages/${material.id}`, {
+    headers: { authorization: `Bot ${env.DISCORD_BOT_TOKEN.trim()}` }, redirect: 'manual', signal: AbortSignal.timeout(5000)
+  });
+  if (!response.ok) throw new AdminError(409, '元の素材を取得できません。投稿者に画像の再送を依頼してください。');
+  const message = await response.json();
+  const attachment = message.author?.id === material.author_id && message.attachments?.find(item => item.id === material.attachment_id);
+  const urls = [services.discordImageUrl(attachment?.url), services.discordImageUrl(attachment?.proxy_url)].filter(Boolean);
+  if (!urls.length) throw new AdminError(409, '元の画像が削除または変更されています。画像を再送してください。');
+  try { return await services.downloadDiscordImage(urls); }
+  catch { throw new AdminError(409, '素材の画像を取得できません。画像を再送してください。'); }
 }
 
 async function submitCompose(env, services, user, form) {
   const entry = { id: string(form, 'id'), kind: string(form, 'kind'), eventId: string(form, 'event'), account: string(form, 'account'), content: string(form, 'content') };
+  const materialId = string(form, 'material');
+  let material;
+  if (materialId) {
+    if (!user.manager || !numeric(materialId)) throw new AdminError(403, '素材の編集には広報担当ロールが必要です。');
+    await materialsTable(env.DB);
+    material = await env.DB.prepare('SELECT * FROM materials WHERE id = ?').bind(materialId).first();
+    if (!material || material.status !== 'new') throw new AdminError(409, 'この素材は処理済みか、確認が必要です。');
+    entry.id = material.id;
+    entry.material = material;
+  }
   const fail = message => showCompose(env, services, user, entry, message, 400);
   if (!numeric(entry.id) || !['main', 'sub'].includes(entry.account)) return fail('投稿先を確認してください。');
   if (entry.kind && !Object.hasOwn(TEMPLATES, entry.kind)) return fail('テンプレートを選び直してください。');
   if (entry.eventId && !await findEvent(env.DB, entry.eventId)) return fail('対象イベントを選び直してください。');
+  const mode = string(form, 'schedule_mode');
+  let scheduleRule;
+  if (mode) {
+    const startAt = jstInput(string(form, 'start_at'));
+    const endAt = jstInput(string(form, 'end_at'));
+    const fixedAt = jstInput(string(form, 'fixed_at'));
+    const daysBefore = Number(string(form, 'days_before'));
+    if (!['auto', 'fixed', 'countdown'].includes(mode) ||
+        (mode === 'auto' && (!startAt || !endAt || Date.parse(endAt) <= Date.now() || Date.parse(startAt) > Date.parse(endAt) || Date.parse(endAt) - Date.parse(startAt) > 365 * 86400000)) ||
+        (mode === 'fixed' && (!fixedAt || Date.parse(fixedAt) <= Date.now())) ||
+        (mode === 'countdown' && (!entry.eventId || !Number.isInteger(daysBefore) || daysBefore < 1 || daysBefore > 365))) return fail('予約方法に必要な日時・イベント・日数を確認してください。');
+    scheduleRule = { mode, startAt, endAt, fixedAt, daysBefore: mode === 'countdown' ? daysBefore : null };
+  }
   const file = form.get('image');
-  const hasImage = file && typeof file !== 'string' && file.size > 0;
+  const hasImage = Boolean(file && typeof file !== 'string' && file.size > 0);
+  const useMaterialImage = !hasImage && material?.has_image && string(form, 'remove_image') !== '1';
   const { valid, weightedLength } = twitterText.parseTweet(entry.content);
   if (entry.content.length > 1500 || (entry.content && !valid)) return fail(`本文を確認してください。Xの文字数は ${weightedLength} / 280 です。`);
-  if (!entry.content && !hasImage) return fail('本文か画像を入力してください。');
+  if (!entry.content && !hasImage && !useMaterialImage) return fail('本文か画像を入力してください。');
   if (!env.DISCORD_BOT_TOKEN?.trim() || !env.DISCORD_APPROVAL_CHANNEL_ID?.trim()) return fail('Discordの承認チャンネルを設定してください。');
   let imageFile;
   if (hasImage) {
@@ -140,17 +184,29 @@ async function submitCompose(env, services, user, form) {
     try { imageFile = services.imageFileFromBytes(new Uint8Array(await file.arrayBuffer())); }
     catch { return fail('画像はJPEGまたはPNGで添付してください。'); }
   }
+  if (useMaterialImage) {
+    if (!env.BUFFER_ORGANIZATION_ID?.trim()) return fail('画像投稿のBuffer設定を確認してください。');
+    imageFile = await materialImage(env, services, material);
+  }
+  if (material) {
+    const claimed = await env.DB.prepare("UPDATE materials SET status = 'submitting' WHERE id = ? AND status = 'new' RETURNING id").bind(material.id).first();
+    if (!claimed) throw new AdminError(409, 'この素材はすでに処理中です。');
+  }
   let result;
   try {
     result = await services.sendForApproval(env, {
       id: entry.id, author: user.id, account: entry.account, content: entry.content, imageFile, preview: true, v2: true,
-      eventId: entry.eventId || undefined, kind: entry.kind || null
+      eventId: entry.eventId || undefined, kind: entry.kind || null, scheduleRule
     });
   } catch (error) {
     console.error('Web submission result unavailable', error.name);
     throw new AdminError(502, '申請結果を確認できませんでした。投稿状況とDiscordの承認チャンネルを確認してください。');
   }
-  if (result.error) return fail(result.error);
+  if (result.error) {
+    if (material) await env.DB.prepare("UPDATE materials SET status = 'new' WHERE id = ? AND status = 'submitting'").bind(material.id).run();
+    return fail(result.error);
+  }
+  if (material) await env.DB.prepare("UPDATE materials SET status = 'submitted' WHERE id = ? AND status = 'submitting'").bind(material.id).run();
   return redirectTo(`/admin/posts/${entry.id}?notice=${result.duplicate ? 'already' : 'sent'}`);
 }
 
@@ -212,8 +268,38 @@ async function adminPage(request, url, env, services, user) {
     }
     return render('テンプレート', 'templates', templatesPage(await templates(env.DB), user.manager));
   }
+  if (path === '/admin/materials' && !postRequest) {
+    if (!user.manager) throw new AdminError(403, '素材の確認には広報担当ロールが必要です。');
+    await materialsTable(env.DB);
+    const { results } = await env.DB.prepare("SELECT id, author_id, content, status FROM materials WHERE status IN ('new', 'submitting') ORDER BY created_at DESC LIMIT 100").all();
+    return render('素材を確認', 'materials', materialsPage(results));
+  }
+  const dismissRoute = /^\/admin\/materials\/(\d{1,22})\/dismiss$/.exec(path);
+  if (dismissRoute && postRequest) {
+    if (!user.manager) throw new AdminError(403, '素材の確認には広報担当ロールが必要です。');
+    await materialsTable(env.DB);
+    await env.DB.prepare("UPDATE materials SET status = 'dismissed' WHERE id = ? AND status = 'new'").bind(dismissRoute[1]).run();
+    return redirectTo('/admin/materials?notice=saved');
+  }
+  const imageRoute = /^\/admin\/materials\/(\d{1,22})\/image$/.exec(path);
+  if (imageRoute && !postRequest) {
+    if (!user.manager) throw new AdminError(403, '素材の確認には広報担当ロールが必要です。');
+    await materialsTable(env.DB);
+    const material = await env.DB.prepare('SELECT * FROM materials WHERE id = ?').bind(imageRoute[1]).first();
+    if (!material?.has_image) throw new AdminError(404, '画像が見つかりません。');
+    const image = await materialImage(env, services, material);
+    return new Response(image.bytes, { headers: { 'content-type': image.extension === 'png' ? 'image/png' : 'image/jpeg', 'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff' } });
+  }
   if (path === '/admin/compose') {
     if (postRequest) return submitCompose(env, services, user, await readForm(request));
+    const materialId = url.searchParams.get('material');
+    if (materialId) {
+      if (!user.manager || !numeric(materialId)) throw new AdminError(403, '素材の編集には広報担当ロールが必要です。');
+      await materialsTable(env.DB);
+      const material = await env.DB.prepare('SELECT * FROM materials WHERE id = ?').bind(materialId).first();
+      if (!material || material.status !== 'new') throw new AdminError(409, 'この素材は処理済みか、確認が必要です。');
+      return showCompose(env, services, user, { id: material.id, material, account: material.account, content: material.content });
+    }
     const kind = url.searchParams.get('kind');
     const eventId = url.searchParams.get('event');
     return showCompose(env, services, user, { kind: Object.hasOwn(TEMPLATES, kind) ? kind : '', eventId: numeric(eventId) ? eventId : '' });
@@ -253,12 +339,14 @@ async function adminPage(request, url, env, services, user) {
     const link = await env.DB.prepare('SELECT event_id FROM post_event_links WHERE post_id = ?').bind(id).first();
     const eventId = link?.event_id ?? '';
     const showEvents = post.account === 'main' && (eventId || countdownDays(post.content));
-    const [live, review, events] = await Promise.all([
+    await env.DB.prepare('CREATE TABLE IF NOT EXISTS post_schedule_rules (post_id TEXT PRIMARY KEY REFERENCES posts(id) ON DELETE CASCADE, mode TEXT NOT NULL, start_at TEXT, end_at TEXT, fixed_at TEXT, days_before INTEGER)').run();
+    const [live, review, events, scheduleRule] = await Promise.all([
       withLiveStatus(env, post), services.webReview(env, id).catch(() => null),
-      showEvents && post.status === 'pending' && user.approver ? eventOptions(env.DB, services, eventId) : []
+      showEvents && post.status === 'pending' && user.approver ? eventOptions(env.DB, services, eventId) : [],
+      env.DB.prepare('SELECT mode, start_at, end_at, fixed_at, days_before FROM post_schedule_rules WHERE post_id = ?').bind(id).first()
     ]);
     const discordUrl = review ? `https://discord.com/channels/${env.DISCORD_GUILD_ID}/${review.channelId}/${review.message.id}` : null;
-    return render('投稿申請', 'posts', postDetail({ post: live, review, user, events, eventId, discordUrl }));
+    return render('投稿申請', 'posts', postDetail({ post: live, review, user, events, eventId, discordUrl, scheduleRule }));
   }
   throw new AdminError(404, 'ページが見つかりません。');
 }

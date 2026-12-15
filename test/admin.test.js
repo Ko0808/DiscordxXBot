@@ -41,6 +41,7 @@ test('WebでDiscordログインし、現在のロールでイベントと共通�
   let queued;
   let bufferCalls = 0;
   let tokenCalls = 0;
+  let incompleteSchedule = false;
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     assert.equal(options.redirect, 'manual');
     if (String(url).endsWith('/oauth2/token')) {
@@ -51,9 +52,10 @@ test('WebでDiscordログインし、現在のロールでイベントと共通�
     }
     if (String(url).endsWith('/users/@me')) return Response.json({ id: '789', username: '<admin>' });
     if (String(url).endsWith('/users/@me/guilds/123/member')) return Response.json({ roles });
+    if (url === 'https://discord.com/api/v10/channels/100/messages/301') return Response.json({ author: { id: '999' }, attachments: [{ id: '302', url: attachmentUrl }] });
     if (url === 'https://discord.com/api/v10/channels/2222/messages') {
-      const payload = JSON.parse(options.body.get('payload_json'));
-      assert.equal(options.body.get('files[0]').name, 'post.jpg');
+      const payload = typeof options.body === 'string' ? JSON.parse(options.body) : JSON.parse(options.body.get('payload_json'));
+      if (typeof options.body !== 'string') assert.equal(options.body.get('files[0]').name, 'post.jpg');
       review = { ...payload, id: '4500', attachments: [{ url: attachmentUrl, filename: 'post.jpg' }] };
       return Response.json(review);
     }
@@ -65,6 +67,7 @@ test('WebでDiscordログインし、現在のロールでイベントと共通�
     if (url === 'https://uploads.buffer.com/uploads') return Response.json({ type: 'image', status: 'ready', id: 'asset-1' }, { status: 201 });
     if (url === 'https://api.buffer.com') {
       const request = JSON.parse(options.body);
+      if (request.query.includes('SchedulePosts')) return Response.json({ data: { posts: { edges: [{ node: { dueAt: '2036-01-01T03:00:00Z' } }], pageInfo: { hasNextPage: incompleteSchedule } } } });
       if (request.variables.input) {
         bufferCalls++;
         queued = request.variables.input;
@@ -130,4 +133,38 @@ test('WebでDiscordログインし、現在のロールでイベントと共通�
   assert.deepEqual(queued.assets, [{ image: { id: 'asset-1' } }]);
   assert.match(review.components[0].components[0].content, /キューに登録しました/);
   assert.match(await (await call('/admin/posts/300')).text(), /予約済み/);
+
+  db.prepare('INSERT INTO materials (id, author_id, channel_id, account, content, has_image, attachment_id) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .run('301', '999', '100', 'main', '素材の本文', 1, '302');
+  roles = [];
+  assert.equal((await call('/admin/materials')).status, 403);
+  assert.equal((await call('/admin/materials/301/image')).status, 403);
+  roles = ['77'];
+  assert.match(await (await call('/admin/materials')).text(), /素材の本文/);
+  assert.equal((await call('/admin/materials/301/image')).status, 200);
+  assert.match(await (await call('/admin/compose?material=301')).text(), /素材の本文/);
+  const materialForm = new FormData();
+  Object.entries({ id: '301', material: '301', account: 'main', content: '添削した本文', event: eventId,
+    schedule_mode: 'auto', start_at: '2036-01-01T12:00', end_at: '2036-01-01T22:00' }).forEach(([key, value]) => materialForm.set(key, value));
+  assert.equal((await call('/admin/compose', { method: 'POST', headers: { origin }, body: materialForm })).status, 303);
+  assert.equal(db.prepare('SELECT status FROM materials WHERE id = ?').get('301').status, 'submitted');
+  assert.match(JSON.stringify(review), /添削した本文/);
+  assert.equal((await call('/admin/posts/301', form({ decision: 'approve', event: eventId }))).status, 303);
+  assert.equal(queued.dueAt, '2036-01-01T06:00:00.000Z');
+  assert.equal(queued.text, '添削した本文');
+  const countdownForm = new FormData();
+  Object.entries({ id: '304', account: 'main', content: '開催をお知らせします', event: eventId,
+    schedule_mode: 'countdown', days_before: '2' }).forEach(([key, value]) => countdownForm.set(key, value));
+  assert.equal((await call('/admin/compose', { method: 'POST', headers: { origin }, body: countdownForm })).status, 303);
+  assert.equal((await call('/admin/posts/304', form({ decision: 'approve', event: eventId }))).status, 303);
+  assert.equal(queued.dueAt, '2035-12-18T09:00:00.000Z');
+  const unsafeForm = new FormData();
+  Object.entries({ id: '305', account: 'main', content: '確認できない予定', schedule_mode: 'auto',
+    start_at: '2036-01-02T12:00', end_at: '2036-01-02T22:00' }).forEach(([key, value]) => unsafeForm.set(key, value));
+  assert.equal((await call('/admin/compose', { method: 'POST', headers: { origin }, body: unsafeForm })).status, 303);
+  incompleteSchedule = true;
+  const before = bufferCalls;
+  assert.equal((await call('/admin/posts/305', form({ decision: 'approve' }))).status, 303);
+  assert.equal(bufferCalls, before);
+  assert.equal(db.prepare('SELECT status FROM posts WHERE id = ?').get('305').status, 'pending');
 });

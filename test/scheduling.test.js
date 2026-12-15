@@ -43,7 +43,7 @@ test('AIはアカウント別の実績と利用できる候補だけを受け取
       }));
       return Response.json({ data: { posts: { edges } } });
     }
-    return Response.json({ data: { posts: { edges: [{ node: { dueAt: '2026-12-07T03:00:00Z' } }] } } });
+    return Response.json({ data: { posts: { edges: [{ node: { dueAt: '2026-12-07T03:00:00Z' } }], pageInfo: { hasNextPage: false } } } });
   });
   const sub = { ...main, account: 'sub' };
   assert.equal((await publicationPlan(sub, env, {}, now)).dueAt, '2026-12-07T06:00:00.000Z');

@@ -30,12 +30,14 @@ test('メンションした本人の素材だけを広報の確認待ちに保�
   const image = 'https://cdn.discordapp.com/attachments/100/303/photo.png';
   const png = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10]);
   const calls = { review: [], buffer: [] };
+  let contentType = 'image/x-png';
+  let actualBytes = png;
   const mockedFetch = t.mock.method(globalThis, 'fetch', async (url, options) => {
     if (url === 'https://discord.com/api/v10/channels/100/messages/300') return Response.json({
       id: '300', author: { id: '789' }, content: '<@456> 試食会まであと3日！',
-      attachments: [{ id: '303', url: image, filename: 'photo.png', size: png.length, content_type: 'image/png' }]
+      attachments: [{ id: '303', url: image, filename: 'photo.png', size: png.length, content_type: contentType }]
     });
-    if (url === image) return new Response(png);
+    if (url === image) return new Response(actualBytes);
     if (url === 'https://discord.com/api/v10/channels/200/messages') {
       assert.equal(options.body.get('files[0]').name, 'post.png');
       calls.review.push(JSON.parse(options.body.get('payload_json')));
@@ -72,6 +74,12 @@ test('メンションした本人の素材だけを広報の確認待ちに保�
   assert.equal(denied.data.flags, 64);
   assert.match(denied.data.content, /投稿者本人/);
   assert.equal(mockedFetch.mock.callCount(), 0);
+
+  actualBytes = new TextEncoder().encode('not an image');
+  await interact(picker);
+  assert.match(calls.reply.content, /JPEGまたはPNG/);
+  assert.equal(database.prepare('SELECT COUNT(*) AS n FROM materials').get().n, 0);
+  actualBytes = png;
 
   assert.deepEqual(await interact(picker), { type: 5, data: { flags: 64 } });
   await interact({ ...picker, id: '401', data: { custom_id: sub.custom_id } });

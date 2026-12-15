@@ -53,10 +53,10 @@ function attachmentImageError(image) {
   if (!Number.isInteger(image.size) || image.size < 1 || image.size > MAX_IMAGE_BYTES) {
     return ['invalid_size', '画像は空でない5 MB以下のファイルを指定してください。'];
   }
-  // Discord may omit its media type. At approval we check the downloaded bytes.
+  // Discord can report a nonstandard media type for valid image filenames.
+  // The downloaded bytes are checked before material intake and before upload.
   const mimeType = image.content_type?.split(';', 1)[0].trim().toLowerCase();
-  const unspecified = !mimeType || mimeType === 'application/octet-stream';
-  const supported = unspecified ? /\.(?:jpe?g|png)$/i.test(image.filename ?? '') : Object.hasOwn(IMAGE_TYPES, mimeType);
+  const supported = Object.hasOwn(IMAGE_TYPES, mimeType ?? '') || /\.(?:jpe?g|png)$/i.test(image.filename ?? '');
   if (!supported) return ['invalid_media_type', '画像の形式はJPEGかPNGを指定してください。'];
   return null;
 }

@@ -163,7 +163,10 @@ test('メンションした本人の素材だけを広報の確認待ちに保�
   assert.doesNotMatch(JSON.stringify(calls.reply), /新しい素材/);
   await press('pr:open:430:310');
   const count = await press(calls.reply.components[1].components[2].custom_id);
-  await press(count.data.custom_id, fields({ days: '2' }));
+  await press(count.data.custom_id, fields({ days: '2e1' }));
+  assert.match(calls.reply.content, /1〜365の数字/);
+  assert.equal(calls.reply.embeds[0].description, '新しい素材');
+  await press(count.data.custom_id, fields({ days: '２' }));
   assert.match(calls.reply.content, /18:00/);
   await press(calls.reply.components[0].components.at(-1).custom_id);
   await press(calls.reply.components[0].components[0].custom_id);
@@ -180,7 +183,12 @@ test('メンションした本人の素材だけを広報の確認待ちに保�
   await press(automatic.data.custom_id, fields({ start: '', end: '' }));
   assert.match(calls.reply.content, /最初の候補/);
   const fixed = await press(calls.reply.components[1].components[1].custom_id);
-  await press(fixed.data.custom_id, fields({ fixed: '2035-12-18 18:30' }));
+  assert.deepEqual(fixed.data.components.map(item => item.component.custom_id), ['date','time']);
+  await press(fixed.data.custom_id, fields({ date: '2035/2/30', time: '1830' }));
+  assert.match(calls.reply.content, /公開日と公開時刻を確認/);
+  assert.equal(calls.reply.embeds[0].description, '試食会のお知らせ');
+  assert.doesNotMatch(JSON.stringify(calls.reply.components), /承認に送る/);
+  await press(fixed.data.custom_id, fields({ date: '２０３５１２１８', time: '１８３０' }));
   assert.match(calls.reply.content, /18:30/);
   const submit = calls.reply.components[2].components[0].custom_id;
   await press(submit);

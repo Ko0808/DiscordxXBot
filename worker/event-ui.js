@@ -7,10 +7,10 @@ export const TEMPLATES = {
 export const row = (...components) => ({ type: 1, components });
 export const button = (custom_id, label, style = 2) => ({ type: 2, custom_id, label, style });
 
-export function input(id, label, { value, description, style = 1, required = false, max_length = 100 } = {}) {
+export function input(id, label, { value, description, placeholder, style = 1, required = false, max_length = 100 } = {}) {
   return {
     type: 18, label, description,
-    component: { type: 4, custom_id: id, style, required, max_length, value: value || undefined }
+    component: { type: 4, custom_id: id, style, required, max_length, placeholder, value: value || undefined }
   };
 }
 

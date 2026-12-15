@@ -8,8 +8,38 @@ import { defaultPublicityChannel, publicityChannelsTable, savePublicityChannel }
 
 const numeric = value => /^\d{1,22}$/.test(value ?? '');
 const fail = message => { throw new AdminError(400, message); };
-const parseDate = value => jstInput(value?.replace(' ', 'T') ?? '');
-const dateHint = '日本時間で YYYY-MM-DD HH:mm の形式';
+const normalize = value => (value ?? '').normalize('NFKC').trim();
+const twoDigits = value => value.padStart(2, '0');
+const dateHint = '日本時間。例 2027/4/5 18:30、202704051830';
+
+function parseDate(value, now = Date.now()) {
+  const text = normalize(value);
+  const full = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})[ T]+(\d{1,2}):(\d{2})$/.exec(text)
+    ?? /^(\d{4})(\d{2})(\d{2})\s?(\d{2})(\d{2})$/.exec(text);
+  const short = /^(\d{1,2})\/(\d{1,2})\s+(\d{1,2}):(\d{2})$/.exec(text);
+  if (!full && !short) return null;
+  const [,month,day,hour,minute] = short ?? [null,...full.slice(2)];
+  const suffix = `-${twoDigits(month)}-${twoDigits(day)}T${twoDigits(hour)}:${minute}`;
+  if (full) return jstInput(full[1] + suffix);
+  const year = new Date(now + 9 * 3600000).getUTCFullYear();
+  // February 29 can be eight years away across a non-leap century.
+  for (let offset = 0; offset <= 8; offset++) {
+    const candidate = jstInput((year + offset) + suffix);
+    if (candidate && Date.parse(candidate) > now) return candidate;
+  }
+  return null;
+}
+
+function fixedDate(fields) {
+  if (fields.fixed !== undefined) return parseDate(fields.fixed);
+  const date = normalize(fields.date);
+  const time = normalize(fields.time);
+  const digits = /^(\d{1,2})(\d{2})$/.exec(time);
+  const formattedTime = digits ? `${digits[1]}:${digits[2]}` : time;
+  const compact = /^(\d{4})(\d{2})(\d{2})$/.exec(date);
+  const formattedDate = compact ? compact.slice(1).join('/') : date;
+  return parseDate(`${formattedDate} ${formattedTime}`);
+}
 const action = (op, id, label, style = 2) => button(`pr:${op}:${id}`, label, style);
 const select = (id, placeholder, options) => row({ type: 3, custom_id: id, placeholder, options });
 const back = id => row(action('inbox', id, '素材一覧へ'));
@@ -112,35 +142,45 @@ function modal(op, id, data) {
     form.components[0].component.required = false;
     return { ...form, custom_id };
   }
-  const date = (name,label) => input(name, label, { required: true, description: dateHint, max_length: 16 });
+  const dateTime = (name,label,required = false) => input(name, label, {
+    required, description: dateHint, placeholder: '2027/4/5 18:30', max_length: 32
+  });
   if (op === 'request') return { custom_id, title: '素材を募集', components: [
-    input('title','募集内容',{ style: 2, max_length: 350, required: true }),date('deadline','提出締切')] };
-  if (op === 'fixed') return { custom_id, title: '日時指定', components: [date('fixed','公開日時')] };
+    input('title','募集内容',{ style: 2, max_length: 350, required: true }),dateTime('deadline','提出締切',true)] };
+  if (op === 'fixed') return { custom_id, title: '日時指定（日本時間）', components: [
+    input('date','公開日',{ required: true, max_length: 16, placeholder: '2027/4/5 または 20270405',
+      description: '4/5 のように年を省くと、次に来る日付になります。' }),
+    input('time','公開時刻',{ required: true, max_length: 8, placeholder: '18:30 または 1830',
+      description: '24時間表記。分まで入力してください。' })] };
   if (op === 'count') return { custom_id, title: '開催日から逆算', components: [
-    input('days','開催の何日前に投稿しますか（18時公開）',{ required: true, max_length: 3 })] };
+    input('days','開催の何日前（18:00 JSTに公開）',{ required: true, max_length: 3, placeholder: '3',
+      description: '1〜365の数字を入力してください。例 3 → 開催3日前の18:00' })] };
   return { custom_id, title: '空き時間に自動配置', components: [
-    input('start','開始日時（省略で今から）',{ description: dateHint, max_length: 16 }),
-    input('end','期限（省略で開始から24時間）',{ description: dateHint, max_length: 16 })] };
+    dateTime('start','開始日時（省略で今から）'),
+    dateTime('end','期限（省略で開始から24時間）')] };
 }
 
 async function plan(op, fields, event, env, services) {
   const rule = { mode: op, fixedAt: null, startAt: null, endAt: null, daysBefore: null };
   if (op === 'fixed') {
-    rule.fixedAt = parseDate(fields.fixed);
-    if (!(Date.parse(rule.fixedAt) > Date.now())) fail('未来の日時を指定してください。' + dateHint);
+    rule.fixedAt = fixedDate(fields);
+    if (!rule.fixedAt) fail('公開日と公開時刻を確認してください。例 公開日 20270405、時刻 1830');
+    if (Date.parse(rule.fixedAt) <= Date.now()) fail('公開日時は現在より後にしてください。');
     return { rule, plan: '日時指定　' + displayTime(rule.fixedAt) + ' JST' };
   }
   if (op === 'count') {
     rule.mode = 'countdown';
-    rule.daysBefore = Number(fields.days);
-    if (!Number.isInteger(rule.daysBefore) || rule.daysBefore < 1 || rule.daysBefore > 365) fail('1〜365の日数を入力してください。');
+    const days = normalize(fields.days);
+    rule.daysBefore = Number(days);
+    if (!/^\d{1,3}$/.test(days) || rule.daysBefore < 1 || rule.daysBefore > 365) fail('開催の何日前かを1〜365の数字で入力してください。例 3');
     const due = countdownDate({ date: event.event_date, days: rule.daysBefore });
     if (!(Date.parse(due) > Date.now())) fail('開催日と日数を確認してください。');
     return { rule, plan: '開催日から逆算　' + displayTime(due) + ' JST' };
   }
   rule.startAt = fields.start ? parseDate(fields.start) : new Date().toISOString();
-  if (!rule.startAt) fail(dateHint);
+  if (!rule.startAt) fail('開始日時を確認してください。' + dateHint);
   rule.endAt = fields.end ? parseDate(fields.end) : new Date(Date.parse(rule.startAt) + 86400000).toISOString();
+  if (!rule.endAt) fail('期限を確認してください。' + dateHint);
   const { issue, slot } = await checkWindow(env, services, rule.startAt, rule.endAt);
   if (issue) fail(issue);
   return { rule, plan: `自動配置　${displayTime(rule.startAt)}〜${displayTime(rule.endAt)} JST\n最初の候補　${displayTime(slot)} JST（承認時に再確認）` };
@@ -274,7 +314,12 @@ async function handle(i, env, services, op, id, extra) {
     }
   }
   if (['save-auto','save-fixed','save-count'].includes(op)) {
-    Object.assign(data,await plan(op.slice(5),modalFields(i.data.components),event,env,services));
+    try {
+      Object.assign(data,await plan(op.slice(5),modalFields(i.data.components),event,env,services));
+    } catch (error) {
+      if (!(error instanceof AdminError)) throw error;
+      return preview(event,id,{ ...data, rule: null, plan: '' },error.message);
+    }
     data.date = event.event_date;
   }
   // Immutable snapshots keep the submitted text identical to the selected preview.

@@ -138,6 +138,9 @@ test('WebでDiscordログインし、現在のロールでイベントと共通�
   assert.equal(created.status, 303);
   const eventId = db.prepare('SELECT id FROM events').get().id;
   assert.match(await (await call(`/admin/compose?event=${eventId}&kind=announcement`)).text(), /ホール/);
+  const template = await call(`/admin/template-text?event=${eventId}&kind=announcement`);
+  assert.match((await template.json()).content, /ホール/);
+  assert.equal((await call('/admin/template-text?kind=missing')).status, 400);
 
   const body = new FormData();
   Object.entries({ id: '300', account: 'main', content: '試食会まであと3日！', kind: 'announcement', event: eventId })
@@ -165,11 +168,14 @@ test('WebでDiscordログインし、現在のロールでイベントと共通�
     .run('301', '999', '100', 'main', '素材の本文', 1, '302');
   roles = [];
   assert.equal((await call('/admin/materials/301/dismiss', form({}))).status, 403);
+  assert.doesNotMatch(await (await call('/admin')).text(), /未確認の素材|素材の募集・確認/);
   assert.equal((await call('/admin/materials')).status, 403);
   assert.equal((await call('/admin/materials/301/image')).status, 403);
   roles = ['77'];
   const request = { title: 'ポスター募集', deadline: '2036-01-03T12:00', nonce: '12345' };
   assert.equal((await call('/admin/requests', form(request))).status, 303);
+  assert.match(await (await call('/admin')).text(), /未確認の素材<\/span><strong>1/);
+  assert.match(await (await call('/admin/materials?new=1')).text(), /open><summary>素材を募集する/);
   assert.match(notices[0].content, /ポスター募集/);
   assert.match(await (await call('/admin/materials')).text(), /募集中/);
   assert.equal((await call('/admin/requests/899/close', form({}))).status, 303);

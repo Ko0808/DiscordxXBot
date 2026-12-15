@@ -10,6 +10,8 @@ const newId = () => ((BigInt(Date.now()) << 24n) | BigInt(crypto.getRandomValues
 const string = (form, name) => String(form.get(name) ?? '').trim();
 const POSTS = 'id, account, content, status, author_id, buffer_id, error';
 const NOTICES = {
+  requested: 'Discordに募集を送りました。募集への返信は「届いた素材」に表示されます。',
+  closed: '募集を締め切りました。', dismissed: '素材を見送りました。',
   saved: '保存しました。', sent: 'Discordの承認チャンネルに申請を送りました。',
   already: 'この申請は送信済みです。', deleted: 'イベントを削除しました。', decision: '最新の状態を表示しています。',
   rejected: '投稿案を差し戻しました。'
@@ -116,6 +118,10 @@ async function loadCalendar(env, services, user, month) {
       FROM posts WHERE ? = 1 OR author_id = ?`).bind(roleAllowed(user), user.id).first(),
     latestPosts(env.DB, user, { limit: 4 })
   ]);
+  if (user.manager) {
+    await materialsTable(env.DB);
+    counts.materials = (await env.DB.prepare("SELECT COUNT(*) AS n FROM materials WHERE status = 'new'").first()).n;
+  }
   return { events: events.results, counts, recent };
 }
 
@@ -327,7 +333,7 @@ async function adminPage(request, url, env, services, user, ctx) {
         throw new AdminError(400, '募集内容と未来の締切を指定してください。');
       await announce(env, title, deadline, nonce);
     }
-    return redirectTo('/admin/materials?notice=saved');
+    return redirectTo('/admin/materials?notice=' + (requestRoute[1] ? 'closed' : 'requested'));
   }
   if (path === '/admin/materials' && !postRequest) {
     if (!user.manager) throw new AdminError(403, '素材の確認には広報担当ロールが必要です。');
@@ -338,7 +344,7 @@ async function adminPage(request, url, env, services, user, ctx) {
       WHERE m.status IN ('new','submitting') ORDER BY m.created_at DESC LIMIT 100`).all();
     const requests = await env.DB.prepare(`SELECT q.*, COUNT(r.material_id) AS total FROM material_requests q
       LEFT JOIN material_responses r ON q.id = r.request_id GROUP BY q.id ORDER BY closed, deadline DESC LIMIT 100`).all();
-    return render('素材を確認', 'materials', materialsPage(results, requests.results, newId()));
+    return render('素材の募集・確認', 'materials', materialsPage(results, requests.results, newId(), url.searchParams.has('new')));
   }
   const dismissRoute = /^\/admin\/materials\/(\d{1,22})\/dismiss$/.exec(path);
   if (dismissRoute && postRequest) {
@@ -346,7 +352,7 @@ async function adminPage(request, url, env, services, user, ctx) {
     await materialsTable(env.DB);
     const dismissed = await env.DB.prepare("UPDATE materials SET status = 'dismissed' WHERE id = ? AND status = 'new' RETURNING id").bind(dismissRoute[1]).first();
     if (dismissed) await notifyAuthor(env, dismissed.id, '今回は掲載を見送りました。ご協力ありがとうございました。');
-    return redirectTo('/admin/materials?notice=saved');
+    return redirectTo('/admin/materials?notice=dismissed');
   }
   const imageRoute = /^\/admin\/materials\/(\d{1,22})\/image$/.exec(path);
   if (imageRoute && !postRequest) {
@@ -356,6 +362,15 @@ async function adminPage(request, url, env, services, user, ctx) {
     if (!material?.has_image) throw new AdminError(404, '画像が見つかりません。');
     const image = await materialImage(env, services, material);
     return new Response(image.bytes, { headers: { 'content-type': image.extension === 'png' ? 'image/png' : 'image/jpeg', 'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff' } });
+  }
+  if (path === '/admin/template-text' && !postRequest) {
+    const kind = url.searchParams.get('kind');
+    if (!Object.hasOwn(TEMPLATES, kind)) throw new AdminError(400, 'テンプレートを選択してください。');
+    const eventId = url.searchParams.get('event');
+    const event = eventId && await findEvent(env.DB, eventId);
+    if (eventId && !event) throw new AdminError(404, '対象イベントを選び直してください。');
+    const template = (await templates(env.DB)).find(item => item.kind === kind);
+    return Response.json({ content: fillTemplate(template.body, event) }, { headers: { 'cache-control': 'no-store' } });
   }
   if (path === '/admin/slots' && !postRequest) {
     const form = url.searchParams;

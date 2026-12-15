@@ -1,3 +1,4 @@
+document.querySelector('.notice[role="alert"]')?.focus();
 const form = document.querySelector('#compose');
 if (form) {
   const text = document.querySelector('#compose-text');
@@ -13,6 +14,18 @@ if (form) {
   const start = form.elements.start_at;
   const end = form.elements.end_at;
   const submit = form.querySelector('button[type="submit"]');
+  const time = document.querySelector('#preview-time');
+  const quick = document.querySelector('#quick-range');
+  const fields = form.elements;
+  const jst = ms => new Date(ms + 9 * 3600000).toISOString().slice(0, 16);
+  for (const button of quick.querySelectorAll('button')) {
+    button.addEventListener('click', () => {
+      const now = Date.now();
+      start.value = jst(now);
+      end.value = jst(now + Number(button.dataset.range) * 86400000);
+      updateSchedule();
+    });
+  }
   let sequence = 0;
   let timer;
   async function checkSlot() {
@@ -23,7 +36,7 @@ if (form) {
       return;
     }
     submit.disabled = true;
-    result.textContent = '空き枠を確認中…';
+    time.textContent = result.textContent = '空き枠を確認中…';
     try {
       const response = await fetch('/admin/slots?' + new URLSearchParams({
         account: account.value, start_at: start.value, end_at: end.value
@@ -31,20 +44,31 @@ if (form) {
       const data = await response.json();
       if (request !== sequence) return;
       submit.disabled = !data.slot;
+      result.classList.toggle('problem', !data.slot);
+      time.textContent = data.slot ? '公開候補　' + jst(Date.parse(data.slot)).replace('T', ' ') + ' JST' : '予約条件を見直してください。';
       result.textContent = data.issue || '最初の候補　' + new Date(data.slot).toLocaleString('ja-JP', {
         timeZone: 'Asia/Tokyo', dateStyle: 'medium', timeStyle: 'short'
       }) + ' JST（承認時に再確認します）';
     } catch {
-      if (request === sequence) result.textContent = '空き枠を確認できません。再確認してください。';
+      if (request === sequence) time.textContent = result.textContent = '空き枠を確認できません。再確認してください。';
     }
   }
   document.querySelector('#check-slot').addEventListener('click', checkSlot);
-  for (const input of [start, end, account]) input.addEventListener('input', updateSchedule);
+  for (const input of [start, end, account, fields.fixed_at, fields.days_before, fields.event]) input.addEventListener('input', updateSchedule);
   function updateSchedule() {
     sequence++;
     clearTimeout(timer);
     slots.hidden = scheduleMode.value !== 'auto';
-    result.textContent = '';
+    quick.hidden = slots.hidden;
+    result.classList.remove('problem');
+    result.textContent = start.value && end.value ? '' : '開始日時と期限を入力するか、期間を選んでください。';
+    time.textContent = '公開期間を選んでください。';
+    if (scheduleMode.value === 'fixed') time.textContent = fields.fixed_at.value
+      ? '公開予定　' + fields.fixed_at.value.replace('T', ' ') + ' JST' : '公開日時を指定してください。';
+    fields.event.required = scheduleMode.value === 'countdown';
+    if (fields.event.required) time.textContent = fields.event.value && fields.days_before.value
+      ? fields.event.selectedOptions[0].text + ' の' + fields.days_before.value + '日前 18:00 JST'
+      : '対象イベントと開催何日前かを指定してください。';
     submit.disabled = !slots.hidden;
     if (!slots.hidden && start.value && end.value) timer = setTimeout(checkSlot, 500);
     for (const group of form.querySelectorAll('[data-schedule]')) {
@@ -77,7 +101,41 @@ if (form) {
       count.textContent = '送信時にXの文字数を確認します。';
     }
   }
-  text.addEventListener('input', updatePreview);
+  let countTimer;
+  text.addEventListener('input', () => {
+    updatePreview();
+    clearTimeout(countTimer);
+    countTimer = setTimeout(countText, 600);
+  });
+  const apply = document.querySelector('#apply-template');
+  apply?.addEventListener('click', async () => {
+    const status = document.querySelector('#template-result');
+    const kind = document.querySelector('#template-kind').value;
+    const event = fields.event.value;
+    apply.disabled = true;
+    status.textContent = '読み込み中…';
+    try {
+      const response = await fetch('/admin/template-text?' + new URLSearchParams({ kind, event }));
+      if (!response.ok) throw new Error();
+      const data = await response.json();
+      if (fields.event.value !== event || document.querySelector('#template-kind').value !== kind) {
+        status.textContent = '選択が変わりました。もう一度反映してください。';
+        return;
+      }
+      if (text.value.trim() && !window.confirm('入力中の本文をテンプレートで置き換えますか？')) {
+        status.textContent = '元の本文を残しました。';
+        return;
+      }
+      text.value = data.content;
+      fields.kind.value = kind;
+      updatePreview();
+      countText();
+      status.textContent = '本文に反映しました。';
+      text.focus();
+    } catch {
+      status.textContent = '読み込めませんでした。本文は変更していません。';
+    } finally { apply.disabled = false; }
+  });
   text.addEventListener('blur', countText);
   account.addEventListener('change', updatePreview);
   function updateImage() {

@@ -31,3 +31,5 @@ Discord、Buffer、Xへの接続や実際の予約・投稿、画像、認証・
 ```powershell
 npm test
 ```
+
+広報管理の画面テストは、Chrome が入った環境で `npm ci` 後に `node scripts/check-ui.js` を実行します。テスト用の画面とデータを使い、Discord や Buffer には送信しません。

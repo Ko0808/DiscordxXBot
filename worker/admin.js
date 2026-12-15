@@ -11,7 +11,8 @@ const string = (form, name) => String(form.get(name) ?? '').trim();
 const POSTS = 'id, account, content, status, author_id, buffer_id, error';
 const NOTICES = {
   saved: '保存しました。', sent: 'Discordの承認チャンネルに申請を送りました。',
-  already: 'この申請は送信済みです。', deleted: 'イベントを削除しました。', decision: '最新の状態を表示しています。'
+  already: 'この申請は送信済みです。', deleted: 'イベントを削除しました。', decision: '最新の状態を表示しています。',
+  rejected: '投稿案を差し戻しました。'
 };
 const templateTable = db => db.prepare('CREATE TABLE IF NOT EXISTS web_templates (kind TEXT PRIMARY KEY, body TEXT NOT NULL)').run();
 const jstInput = value => {
@@ -210,7 +211,7 @@ async function submitCompose(env, services, user, form) {
   return redirectTo(`/admin/posts/${entry.id}?notice=${result.duplicate ? 'already' : 'sent'}`);
 }
 
-async function adminPage(request, url, env, services, user) {
+async function adminPage(request, url, env, services, user, ctx) {
   const path = url.pathname.replace(/\/$/, '');
   const postRequest = request.method === 'POST';
   const render = (title, tab, main, options = {}) => page({ title, user, tab, main, notice: NOTICES[url.searchParams.get('notice')], ...options });
@@ -329,10 +330,14 @@ async function adminPage(request, url, env, services, user) {
       const decision = string(form, 'decision');
       const reason = string(form, 'reason');
       if (!['approve', 'reject'].includes(decision)) throw new AdminError(400, '承認または差し戻しを選んでください。');
-      if (decision === 'reject' && (!reason || reason.length > 300)) throw new AdminError(400, '差し戻しの理由を300文字以内で入力してください。');
+      if (decision === 'reject') {
+        if (reason.length > 300) throw new AdminError(400, '差し戻しの理由は300文字以内で入力してください。');
+        const rejected = await services.webDecision(env, { id, status: 'rejected', reason }, ctx);
+        return redirectTo(`${path}?notice=${rejected ? 'rejected' : 'decision'}`);
+      }
       const eventId = string(form, 'event');
       if (eventId && post.account === 'main' && !await findEvent(env.DB, eventId)) throw new AdminError(400, '関連イベントを選び直してください。');
-      await services.webDecision(env, { id, status: decision === 'approve' ? 'processing' : 'rejected', reason, eventId });
+      await services.webDecision(env, { id, status: 'processing', eventId }, ctx);
       return redirectTo(`${path}?notice=decision`);
     }
     await services.eventLinksTable(env.DB);
@@ -368,7 +373,7 @@ export async function handleAdmin(request, env, services, ctx) {
     if (request.method === 'POST' && url.pathname === '/admin/logout') return await signOut(request, env);
     user = await signedInMember(request, env, ctx);
     if (!user) return page({ title: '広報管理', status: 401, main: entrance('広報管理', 'Discordでログインして、イベントと投稿計画を開きます。') });
-    return await adminPage(request, url, env, services, user);
+    return await adminPage(request, url, env, services, user, ctx);
   } catch (error) {
     if (!(error instanceof AdminError)) console.error('Web admin failed', error.name);
     const message = error instanceof AdminError ? error.message : '処理を確認できませんでした。少し待ってから投稿状況を確認してください。';

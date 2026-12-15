@@ -190,7 +190,7 @@ export function postDetail({ post, review, user, events, eventId, discordUrl, sc
       ${user.approver && post.status === 'pending' ? `<form method="post" class="form">
         ${events.length ? `<label>関連イベント<select name="event">${eventOptions(events, eventId)}</select></label>` : ''}
         <button class="primary" name="decision" value="approve" type="submit">承認して予約</button>
-        <label>差し戻しの理由<textarea name="reason" maxlength="300" rows="3" placeholder="修正してほしい点"></textarea></label>
+        <label>差し戻しの理由（任意）<textarea name="reason" maxlength="300" rows="3" placeholder="修正してほしい点"></textarea></label>
         <button class="danger" name="decision" value="reject" type="submit">差し戻す</button>
       </form>` : '<p class="muted">現在の状態を表示しています。</p>'}
     </section>

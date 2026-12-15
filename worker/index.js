@@ -615,14 +615,25 @@ function handleTemplatePreview(interaction, env, ctx) {
   return response({ type: 6 });
 }
 async function handleDecision(interaction, env, id, status, imageUrls, reason, edit = payload => editMessage(interaction, payload)) {
-  const changed = await env.DB.prepare("UPDATE posts SET status = ? WHERE id = ? AND status = 'pending' RETURNING id, account, content").bind(status, id).first();
-  if (!changed) return;
   if (status === 'rejected') {
-    if (reason) await env.DB.prepare('UPDATE posts SET error = ? WHERE id = ?').bind(`review:${reason}`, id).run();
-    await editDecisionMessage(interaction, '差し戻しました', [reason && `理由：${reason}`, changed.content].filter(Boolean).join('\n\n'), [], edit);
+    const content = await rejectPendingPost(env, id, reason);
+    if (content !== undefined) await showRejection(interaction, content, reason, edit);
     return;
   }
+  const changed = await env.DB.prepare("UPDATE posts SET status = ? WHERE id = ? AND status = 'pending' RETURNING id, account, content").bind(status, id).first();
+  if (!changed) return;
   await processApproval(interaction, changed, env, imageUrls, edit);
+}
+
+async function rejectPendingPost(env, id, reason) {
+  const post = await env.DB.prepare(`UPDATE posts SET status = 'rejected', error = ?
+    WHERE id = ? AND status = 'pending' AND buffer_id IS NULL RETURNING content`)
+    .bind(reason ? `review:${reason}` : null, id).first();
+  return post?.content;
+}
+
+function showRejection(interaction, content, reason, edit) {
+  return editDecisionMessage(interaction, '差し戻しました', [reason && `理由：${reason}`, content].filter(Boolean).join('\n\n'), [], edit);
 }
 function approvalAttachmentUrls(message) {
   const preview = message?.embeds?.find(embed => embed.title === IMAGE_LABEL && embed.type === 'rich')?.image;
@@ -802,10 +813,20 @@ async function webReview(env, id) {
   };
 }
 
-async function webDecision(env, { id, status, reason, eventId }) {
+async function webDecision(env, { id, status, reason, eventId }, ctx) {
+  if (status === 'rejected') {
+    const content = await rejectPendingPost(env, id, reason);
+    if (content === undefined) return false;
+    const sync = webReview(env, id).then(review => {
+      if (review) return showRejection(review, content, reason, review.edit);
+    }).catch(error => console.warn('Discord rejection card sync failed', id, error.name));
+    if (ctx?.waitUntil) ctx.waitUntil(sync);
+    else await sync;
+    return true;
+  }
   const review = await webReview(env, id);
   if (!review) throw new AdminError(409, '承認カードが見つかりません。投稿状況と承認チャンネルを確認してください。');
-  if (eventId && status === 'processing') {
+  if (eventId) {
     await eventLinksTable(env.DB);
     await env.DB.prepare(`INSERT INTO post_event_links (post_id, event_id)
       SELECT id, ? FROM posts WHERE id = ? AND status = 'pending' AND account = 'main'
@@ -813,7 +834,7 @@ async function webDecision(env, { id, status, reason, eventId }) {
   }
   const hasImage = review.message.attachments?.length || review.message.embeds?.some(embed => embed.title === IMAGE_LABEL) ||
     review.message.components?.some(item => item.components?.some(child => child.type === 12));
-  if (status === 'processing' && hasImage && (!review.imageUrls.length || !env.BUFFER_ORGANIZATION_ID?.trim())) {
+  if (hasImage && (!review.imageUrls.length || !env.BUFFER_ORGANIZATION_ID?.trim())) {
     throw new AdminError(409, '添付画像を取得できません。画像とBufferの設定を確認してください。');
   }
   await handleDecision(review, env, id, status, review.imageUrls, reason, review.edit);
@@ -1006,11 +1027,11 @@ export default { async fetch(request, env, ctx) {
     if (!isApprover(i, env)) return response(ephemeral('承認担当ロールが必要です。'));
     if (i.type === 3 && match[1] === 'reject' && (i.message?.flags & COMPONENTS_V2)) {
       return showModal({ custom_id: `reject-note:${match[2]}`, title: '投稿を差し戻す', components: [{
-        type: 18, label: '差し戻しの理由', component: { type: 4, style: 2, custom_id: 'reason', max_length: 300, required: true }
+        type: 18, label: '差し戻しの理由（任意）', component: { type: 4, style: 2, custom_id: 'reason', max_length: 300, required: false }
       }] });
     }
     const reason = i.type === 5 ? modalFields(i.data.components).reason : undefined;
-    if (i.type === 5 && !reason) return response(ephemeral('差し戻しの理由を入力してください。'));
+    if (i.type === 5 && reason?.length > 300) return response(ephemeral('差し戻しの理由は300文字以内で入力してください。'));
     const status = match[1] === 'approve' ? 'processing' : 'rejected';
     const imageUrls = match[3] ? approvalAttachmentUrls(i.message) : [];
     if (status === 'processing' && match[3] && (!imageUrls.length || !env.BUFFER_ORGANIZATION_ID || !env.BUFFER_API_KEY)) {

@@ -47,6 +47,7 @@ test('WebでDiscordログインし、現在のロールでイベントと共通�
   let bufferCalls = 0;
   let tokenCalls = 0;
   let incompleteSchedule = false;
+  let reviewReadStatus = 200;
   let rateLimited = false;
   let memberChecks = 0;
   t.mock.method(globalThis, 'fetch', async (url, options) => {
@@ -72,6 +73,7 @@ test('WebでDiscordログインし、現在のロールでイベントと共通�
     }
     if (url === 'https://discord.com/api/v10/channels/2222/messages/4500') {
       if (options.method === 'PATCH') review = { ...review, ...JSON.parse(options.body) };
+      else if (reviewReadStatus !== 200) return new Response(null, { status: reviewReadStatus });
       return Response.json(review);
     }
     if (url === attachmentUrl) return new Response(jpg);
@@ -194,6 +196,26 @@ test('WebでDiscordログインし、現在のロールでイベントと共通�
   assert.equal((await call('/admin/posts/305', form({ decision: 'approve' }))).status, 303);
   assert.equal(bufferCalls, before);
   assert.equal(db.prepare('SELECT status FROM posts WHERE id = ?').get('305').status, 'pending');
+
+  // An interval that contains only the already occupied noon slot cannot be booked.
+  incompleteSchedule = false;
+  assert.equal((await call('/admin/compose', form({ id: '306', account: 'main', content: '空き枠なし',
+    schedule_mode: 'auto', start_at: '2036-01-01T12:00', end_at: '2036-01-01T13:00' }))).status, 303);
+  assert.equal((await call('/admin/posts/306', form({ decision: 'approve' }))).status, 303);
+  assert.match(await (await call('/admin/posts/306')).text(), /投稿期限までに空き枠がありません/);
+  assert.equal(bufferCalls, before);
+  reviewReadStatus = 404;
+  const rejected = await call('/admin/posts/306', form({ decision: 'reject', event: '99999' }));
+  assert.equal(rejected.status, 303);
+  assert.match(await (await call(rejected.headers.get('location'))).text(), /投稿案を差し戻しました/);
+  assert.deepEqual({ ...db.prepare('SELECT status, error FROM posts WHERE id = ?').get('306') }, { status: 'rejected', error: null });
+  reviewReadStatus = 429;
+  assert.equal((await call('/admin/posts/305', form({ decision: 'reject', reason: '予約時間を見直す' }))).status, 303);
+  assert.equal(db.prepare('SELECT error FROM posts WHERE id = ?').get('305').error, 'review:予約時間を見直す');
+  assert.equal((await call('/admin/posts/301', form({ decision: 'reject' }))).status, 303);
+  assert.equal(db.prepare('SELECT status FROM posts WHERE id = ?').get('301').status, 'queued');
+  assert.equal(bufferCalls, before);
+
   rateLimited = true;
   const limited = await call('/admin/events/new', form(fields));
   assert.equal(limited.status, 503);

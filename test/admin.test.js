@@ -161,10 +161,18 @@ test('WebでDiscordログインし、現在のロールでイベントと共通�
   assert.equal((await call('/admin/materials/0/dismiss', form({}))).status, 303);
   assert.match(await (await call('/admin/materials')).text(), /素材の本文/);
   assert.equal((await call('/admin/materials/301/image')).status, 200);
-  assert.match(await (await call('/admin/compose?material=301')).text(), /素材の本文/);
+  const materialPage = await call('/admin/compose?material=301');
+  assert.match(await materialPage.text(), /素材の本文/);
+  // With no-referrer, a browser sets Origin: null on native form submissions.
+  assert.equal(materialPage.headers.get('referrer-policy'), 'same-origin');
   const materialForm = new FormData();
   Object.entries({ id: '301', material: '301', account: 'main', content: '添削した本文', event: eventId,
     schedule_mode: 'auto', start_at: '2036-01-01T12:00', end_at: '2036-01-01T22:00' }).forEach(([key, value]) => materialForm.set(key, value));
+  for (const blockedOrigin of ['null', 'https://another.example']) {
+    const result = await call('/admin/compose', { method: 'POST', headers: { origin: blockedOrigin }, body: materialForm });
+    assert.equal(result.status, 403);
+    assert.equal(db.prepare('SELECT status FROM materials WHERE id = ?').get('301').status, 'new');
+  }
   assert.equal((await call('/admin/compose', { method: 'POST', headers: { origin }, body: materialForm })).status, 303);
   assert.equal(db.prepare('SELECT status FROM materials WHERE id = ?').get('301').status, 'submitted');
   assert.match(JSON.stringify(review), /添削した本文/);

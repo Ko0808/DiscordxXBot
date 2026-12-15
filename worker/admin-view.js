@@ -52,7 +52,8 @@ ${notice ? `<p class="notice" role="${issue ? 'alert' : 'status'}">${h(notice)}<
 ${main}</main></body></html>`, { status, headers: {
     'content-type': 'text/html; charset=utf-8', 'cache-control': 'private, no-store',
     'content-security-policy': "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: https://cdn.discordapp.com https://media.discordapp.net; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
-    'referrer-policy': 'no-referrer', 'x-content-type-options': 'nosniff'
+    // Native form POSTs need a non-null Origin for the server's same-origin check.
+    'referrer-policy': 'same-origin', 'x-content-type-options': 'nosniff'
   } });
 }
 

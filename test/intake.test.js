@@ -23,17 +23,30 @@ test('メンションした本人の素材だけを広報の確認待ちに保�
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
   const env = {
     DISCORD_PUBLIC_KEY: publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('hex'),
-    DISCORD_GUILD_ID: '123', DISCORD_INTAKE_CHANNEL_ID: '100', DISCORD_APPROVAL_CHANNEL_ID: '200',
+    DISCORD_APPLICATION_ID: '456', DISCORD_GUILD_ID: '123', DISCORD_INTAKE_CHANNEL_ID: '100', DISCORD_APPROVAL_CHANNEL_ID: '200',
     DISCORD_APPROVER_ROLE_ID: '7', DISCORD_BOT_TOKEN: 'test', BUFFER_API_KEY: 'test',
     BUFFER_MAIN_CHANNEL_ID: 'main', BUFFER_ORGANIZATION_ID: 'org', DB: db
   };
   const image = 'https://cdn.discordapp.com/attachments/100/303/photo.png';
   const png = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10]);
-  const calls = { review: [], buffer: [] };
+  const calls = { review: [], buffer: [], panels: [], alerts: [] };
   let contentType = 'image/x-png';
   let replyTo;
   let actualBytes = png;
   const mockedFetch = t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url.endsWith('/channels/100/messages/310')) return Response.json({
+      id: '310', author: { id: '789' }, message_reference: { message_id: '560' }, content: '<@456> 新しい素材'
+    });
+    if (url === 'https://discord.com/api/v10/channels/100/messages') {
+      calls.request = JSON.parse(options.body);
+      return Response.json({ id: '560' });
+    }
+    if (/channels\/(600|601)\/messages$/.test(url)) {
+      const payload = JSON.parse(options.body);
+      if (payload.content.includes('届きました')) calls.alerts.push(payload);
+      else calls.panels.push(payload);
+      return Response.json({ id: '620' });
+    }
     if (url === 'https://discord.com/api/v10/channels/100/messages/300') return Response.json({
       id: '300', message_reference: replyTo ? { message_id: replyTo } : undefined, author: { id: '789' }, content: '<@456> 試食会まであと3日！',
       attachments: [{ id: '303', url: image, filename: 'photo.png', size: png.length, content_type: contentType }]
@@ -46,6 +59,9 @@ test('メンションした本人の素材だけを広報の確認待ちに保�
     }
     if (url === 'https://uploads.buffer.com/uploads') return Response.json({ type: 'image', status: 'ready', id: 'asset-1' }, { status: 201 });
     if (url === 'https://api.buffer.com') {
+      if (JSON.parse(options.body).query.includes('SchedulePosts')) {
+        return Response.json({ data: { posts: { edges: [], pageInfo: { hasNextPage: false } } } });
+      }
       const { variables } = JSON.parse(options.body);
       calls.buffer.push(variables.input);
       return Response.json({ data: { createPost: { __typename: 'PostActionSuccess', post: { id: 'buffer-1', dueAt: variables.input.dueAt } } } });
@@ -102,5 +118,66 @@ test('メンションした本人の素材だけを広報の確認待ちに保�
   assert.equal(saved.content, '試食会まであと3日！');
   const panel = await interact({ data: { custom_id: 'panel:open' }, member: { user: { id: '789' } } });
   assert.equal(panel.data.flags, 64);
-  assert.deepEqual(panel.data.components[0].components.map(item => item.label), ['イベント', 'テンプレート', '投稿状況']);
+  assert.deepEqual(panel.data.components[0].components.map(item => item.label), ['イベント別の広報', 'イベント', 'テンプレート', '投稿状況']);
+
+  let serial = 700;
+  function press(custom_id, data = {}, channel_id = '600', roles = ['7']) {
+    return interact({ id: String(++serial), channel_id, member: { roles, user: { id: '777' } },
+      type: data.components ? 5 : 3, data: { custom_id, ...data } });
+  }
+  const fields = values => ({ components: Object.entries(values).map(([custom_id,value]) => ({ component: { custom_id,value } })) });
+  const configure = channel => press('pr:channel:430', { values: [channel],
+    resolved: { channels: { [channel]: { id: channel, type: 0 } } } });
+  assert.match((await press('pr:events', {}, '600', [])).data.content, /広報担当ロール/);
+  await press('pr:events');
+  assert.equal(calls.reply.components[0].components[0].options[0].value, '430');
+  await press('pr:event', { values: ['430'] });
+  assert.equal(calls.reply.components[0].components[0].type, 8);
+  await configure('601');
+  await configure('600');
+  assert.equal(calls.panels.length, 2);
+  await press('pr:inbox:430', {}, '601');
+  assert.match(calls.reply.content, /現在の広報チャンネル/);
+  const requestModal = await press('pr:request:430');
+  await press(requestModal.data.custom_id, fields({ title: '試食写真', deadline: '2035-12-19 12:00' }));
+  assert.match(calls.request.content, /試食写真/);
+  assert.equal(database.prepare("SELECT event_id FROM request_events WHERE request_id='560'").get().event_id, '430');
+  await interact({ ...picker, id: '850', message: { ...picker.message, message_reference: { message_id: '310' } },
+    data: { custom_id: 'intake:310:789' } });
+  assert.equal(calls.alerts.length, 1);
+  assert.equal(calls.alerts[0].components[0].components[0].custom_id, 'pr:open:430:310');
+  database.exec("INSERT INTO events (id,name,event_date,created_by) VALUES ('440','他イベント','2035-12-24','777'); INSERT INTO publicity_channels VALUES ('440','601')");
+  await press('pr:inbox:440', {}, '601');
+  assert.doesNotMatch(JSON.stringify(calls.reply), /新しい素材/);
+  await press('pr:open:430:310');
+  const count = await press(calls.reply.components[1].components[2].custom_id);
+  await press(count.data.custom_id, fields({ days: '2' }));
+  assert.match(calls.reply.content, /18:00/);
+  await press(calls.reply.components[0].components.at(-1).custom_id);
+  await press(calls.reply.components[0].components[0].custom_id);
+  assert.equal(database.prepare("SELECT status FROM materials WHERE id='310'").get().status, 'dismissed');
+  await press('pr:inbox:430');
+  assert.equal(calls.reply.components[0].components[0].options[0].value, '300');
+  await press('pr:pick:430', { values: ['300'] });
+  assert.equal(calls.reply.embeds[0].image.url, image);
+  const edit = await press(calls.reply.components[0].components[0].custom_id);
+  assert.equal(edit.type, 9);
+  await press(edit.data.custom_id, fields({ body: '試食会のお知らせ' }));
+  assert.equal(calls.reply.embeds[0].description, '試食会のお知らせ');
+  const automatic = await press(calls.reply.components[1].components[0].custom_id);
+  await press(automatic.data.custom_id, fields({ start: '', end: '' }));
+  assert.match(calls.reply.content, /最初の候補/);
+  const fixed = await press(calls.reply.components[1].components[1].custom_id);
+  await press(fixed.data.custom_id, fields({ fixed: '2035-12-18 18:30' }));
+  assert.match(calls.reply.content, /18:30/);
+  const submit = calls.reply.components[2].components[0].custom_id;
+  await press(submit);
+  assert.match(calls.reply.content, /承認チャンネルへ送りました/);
+  await press(submit);
+  assert.match(calls.reply.content, /処理済み/);
+  assert.equal(calls.review.length, 1);
+  assert.equal(calls.buffer.length, 0);
+  assert.equal(database.prepare("SELECT status FROM materials WHERE id='300'").get().status, 'submitted');
+  assert.equal(database.prepare("SELECT event_id FROM post_event_links WHERE post_id='300'").get().event_id, '430');
+  assert.equal(database.prepare("SELECT fixed_at FROM post_schedule_rules WHERE post_id='300'").get().fixed_at, '2035-12-18T09:30:00.000Z');
 });

@@ -7,6 +7,7 @@ export const revisionTable = db => db.prepare(`CREATE TABLE IF NOT EXISTS post_r
 );`).run();
 
 export async function requestTables(db) {
+  await db.prepare('CREATE TABLE IF NOT EXISTS request_events (request_id TEXT PRIMARY KEY, event_id TEXT NOT NULL)').run();
   await db.prepare(`CREATE TABLE IF NOT EXISTS material_requests (
   id TEXT PRIMARY KEY, title TEXT NOT NULL, deadline TEXT NOT NULL, closed INTEGER NOT NULL DEFAULT 0
 )`).run();
@@ -15,7 +16,7 @@ export async function requestTables(db) {
 )`).run();
 }
 
-async function send(env, channel, payload) {
+export async function send(env, channel, payload) {
   const response = await fetch(`https://discord.com/api/v10/channels/${channel}/messages`, {
     method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(5000),
     headers: { authorization: `Bot ${env.DISCORD_BOT_TOKEN.trim()}`, 'content-type': 'application/json' },
@@ -25,7 +26,7 @@ async function send(env, channel, payload) {
   return response.json();
 }
 
-export async function announce(env, title, deadline, nonce) {
+export async function announce(env, title, deadline, nonce, eventId) {
   const channel = env.DISCORD_INTAKE_CHANNEL_ID?.trim();
   if (!channel) throw new AdminError(503, 'Discordの素材受付チャンネルを設定してください。');
   await requestTables(env.DB);
@@ -33,7 +34,19 @@ export async function announce(env, title, deadline, nonce) {
     content: `**素材募集**｜${title}\n締切：${displayTime(deadline)} JST\nこのメッセージに返信し、本文に <@${env.DISCORD_APPLICATION_ID.trim()}> を入力して素材を送ってください。画像は1枚までです。Botが返信したら「素材を送る」を押してください。`,
     nonce: 'req:' + nonce, enforce_nonce: true
   });
-  await env.DB.prepare('INSERT OR IGNORE INTO material_requests (id,title,deadline) VALUES (?,?,?)').bind(message.id,title,deadline).run();
+  const insert = env.DB.prepare('INSERT OR IGNORE INTO material_requests (id,title,deadline) VALUES (?,?,?)').bind(message.id,title,deadline);
+  if (!eventId) return insert.run();
+  await env.DB.batch([insert, env.DB.prepare('INSERT OR IGNORE INTO request_events (request_id,event_id) VALUES (?,?)').bind(message.id,eventId)]);
+}
+
+export async function submitMaterial(db, id, submit) {
+  const claimed = await db.prepare("UPDATE materials SET status = 'submitting' WHERE id = ? AND account = 'main' AND status = 'new' RETURNING id").bind(id).first();
+  if (!claimed) throw new AdminError(409, 'この素材はすでに処理中か処理済みです。');
+  // Keep an uncertain delivery locked until the approval channel has been checked.
+  const result = await submit();
+  await db.prepare("UPDATE materials SET status = ? WHERE id = ? AND status = 'submitting'")
+    .bind(result.error ? 'new' : 'submitted', id).run();
+  return result;
 }
 
 // Only share the outcome in the original channel, never the reviewer's comments.

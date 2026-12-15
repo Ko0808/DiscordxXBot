@@ -36,21 +36,22 @@ export const adminLink = (origin, path = '/admin') => ({ type: 2, style: 5, labe
 
 export function panelLauncher(origin) {
   return card('広報パネル', 'イベント、テンプレート、投稿状況を開きます。', {
-    controls: [row(origin ? adminLink(origin) : button('panel:open', '広報パネルを開く', 1))]
+    controls: [row(button('panel:open', '広報パネルを開く', 1), ...(origin ? [adminLink(origin)] : []))]
   });
 }
 
 export function panelHome(origin) {
   if (origin) return {
-    content: '**広報パネル**\n素材の提出は受付チャンネルでBotにメンションし、「素材を送る」を押します。募集や編集はWebから行えます。',
+    content: '**広報パネル**\n広報担当はイベントを選んで広報チャンネルを設定できます。素材の提出は受付チャンネルでBotにメンションしてください。',
     embeds: [],
-    components: [row(button('panel:posts', '投稿状況'), adminLink(origin))]
+    components: [row(button('pr:events', 'イベント別の広報', 1), button('panel:posts', '投稿状況'), adminLink(origin))]
   };
   return {
     content: '**広報パネル**',
     embeds: [],
     components: [row(
-      button('panel:events', 'イベント', 1),
+      button('pr:events', 'イベント別の広報', 1),
+      button('panel:events', 'イベント'),
       button('panel:templates', 'テンプレート'),
       button('panel:posts', '投稿状況')
     )]

@@ -90,6 +90,16 @@ CREATE TABLE IF NOT EXISTS material_requests (
 CREATE TABLE IF NOT EXISTS material_responses (
   material_id TEXT PRIMARY KEY, request_id TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS publicity_channels (
+  event_id TEXT PRIMARY KEY, channel_id TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS request_events (
+  request_id TEXT PRIMARY KEY, event_id TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS publicity_drafts (
+  id TEXT PRIMARY KEY, event_id TEXT NOT NULL, material_id TEXT NOT NULL, owner_id TEXT NOT NULL,
+  channel_id TEXT NOT NULL, data TEXT NOT NULL, expires INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS post_revisions (
   previous_id TEXT PRIMARY KEY, post_id TEXT UNIQUE NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
   root_id TEXT NOT NULL, previous_status TEXT NOT NULL

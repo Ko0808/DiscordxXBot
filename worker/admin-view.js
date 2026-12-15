@@ -130,11 +130,12 @@ function eventOptions(events, selected) {
     `<option value="${h(event.id)}"${event.id === selected ? ' selected' : ''}>${h(event.event_date)}  ${h(event.name)}</option>`).join('');
 }
 
-export function materialsPage(materials, requests, nonce, openRequest = false) {
-  return `${heading('素材の募集・確認', '届いた素材から投稿案を作り、承認担当に送ります。')}
+export function materialsPage(materials, requests, nonce, openRequest = false, events = []) {
+  return `${heading('素材の募集・確認', 'Discordの「/広報パネル」→「イベント別の広報」で、素材を確認するチャンネルを設定できます。')}
   <details class="surface inset" ${openRequest ? 'open' : ''}><summary>素材を募集する</summary>
     <form class="form" action="/admin/requests" method="post" data-confirm="Discordの素材受付チャンネルに募集を送信しますか？">
       <input type="hidden" name="nonce" value="${h(nonce)}">
+      <label>対象イベント<select name="event">${eventOptions(events)}</select></label>
       <label>募集内容<textarea name="title" rows="3" maxlength="500" required placeholder="例：試食会の告知に使うポスターを1枚お願いします"></textarea></label>
       <label>提出締切（日本時間）<input type="datetime-local" name="deadline" required></label>
       <p class="muted">募集への返信にBotのメンションを入れてもらうと、素材と募集が紐づきます。</p>

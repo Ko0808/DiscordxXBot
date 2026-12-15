@@ -1,0 +1,308 @@
+import twitterText from 'twitter-text';
+import { button, row, input, modalFields, templateEditForm } from './event-ui.js';
+import { announce, notifyAuthor, requestTables, materialsTable, send, submitMaterial } from './materials.js';
+import { checkWindow, jstInput, materialImageUrls } from './admin.js';
+import { AdminError } from './admin-auth.js';
+import { countdownDate, displayTime } from './scheduling.js';
+
+const numeric = value => /^\d{1,22}$/.test(value ?? '');
+const fail = message => { throw new AdminError(400, message); };
+const parseDate = value => jstInput(value?.replace(' ', 'T') ?? '');
+const dateHint = '日本時間で YYYY-MM-DD HH:mm の形式';
+const action = (op, id, label, style = 2) => button(`pr:${op}:${id}`, label, style);
+const select = (id, placeholder, options) => row({ type: 3, custom_id: id, placeholder, options });
+const back = id => row(action('inbox', id, '素材一覧へ'));
+
+async function setup(db) {
+  await db.batch([
+    db.prepare('CREATE TABLE IF NOT EXISTS publicity_channels (event_id TEXT PRIMARY KEY, channel_id TEXT NOT NULL)'),
+    db.prepare(`CREATE TABLE IF NOT EXISTS publicity_drafts (
+      id TEXT PRIMARY KEY, event_id TEXT NOT NULL, material_id TEXT NOT NULL, owner_id TEXT NOT NULL,
+      channel_id TEXT NOT NULL, data TEXT NOT NULL, expires INTEGER NOT NULL)`)
+  ]);
+}
+
+export async function alertTeam(env, materialId) {
+  const db = env.DB;
+  await setup(db);
+  await requestTables(db);
+  const route = await db.prepare(`SELECT e.id,e.name,c.channel_id FROM material_responses r
+    JOIN request_events q ON q.request_id=r.request_id JOIN events e ON e.id=q.event_id
+    JOIN publicity_channels c ON c.event_id=e.id WHERE r.material_id=?`).bind(materialId).first();
+  if (route) await send(env, route.channel_id, {
+    content: `「${route.name}」に素材が届きました。`,
+    components: [row(action('open', route.id + ':' + materialId, '素材を確認', 1))]
+  });
+}
+
+async function events(db, page) {
+  const { results } = await db.prepare(`SELECT id,name,event_date FROM events
+    ORDER BY event_date DESC,id DESC LIMIT 26 OFFSET ?`).bind(page * 25).all();
+  if (!results.length) return { content: 'イベントを登録してから開いてください。' };
+  const components = [select('pr:event', '広報を担当するイベントを選択', results.slice(0,25).map(e => ({
+    label: e.name, description: e.event_date, value: e.id
+  })))];
+  const buttons = [];
+  if (page) buttons.push(action('events', page - 1, '前へ'));
+  if (results.length > 25) buttons.push(action('events', page + 1, '次へ'));
+  if (buttons.length) components.push(row(...buttons));
+  return { content: 'イベントごとに広報チャンネルを設定できます。', components };
+}
+
+function controls(event) {
+  return row(action('inbox', event.id, '素材を確認', 1), action('request', event.id, '素材を募集'),
+    action('requests', event.id, '募集状況'));
+}
+
+async function configure(i, env, event, channel) {
+  const selected = i.data.resolved?.channels?.[channel];
+  if (!numeric(channel) || selected?.type !== 0 || selected.id !== channel) fail('サーバー内のテキストチャンネルを選んでください。');
+  await send(env, channel, {
+    content: `**${event.name}｜広報**　${event.event_date}\n広報担当者はここで素材の募集・編集と承認依頼ができます。`,
+    components: [controls(event)]
+  });
+  await env.DB.prepare(`INSERT INTO publicity_channels VALUES (?,?)
+    ON CONFLICT(event_id) DO UPDATE SET channel_id=excluded.channel_id`).bind(event.id, channel).run();
+  return { content: `「${event.name}」の広報パネルを <#${channel}> に設置しました。` };
+}
+
+// Unassigned submissions are available to the first team that uses them.
+const source = `FROM materials m LEFT JOIN material_responses r ON r.material_id=m.id
+  LEFT JOIN request_events q ON q.request_id=r.request_id
+  LEFT JOIN material_requests a ON a.id=r.request_id
+  WHERE m.account='main' AND m.status='new' AND (q.event_id IS NULL OR q.event_id=?)`;
+
+async function inbox(db, event, page) {
+  const { results } = await db.prepare(`SELECT m.*,a.title ${source}
+    ORDER BY m.created_at DESC,m.id DESC LIMIT 26 OFFSET ?`).bind(event.id,page * 25).all();
+  const components = [];
+  if (results.length) components.push(select('pr:pick:' + event.id, '素材を選んで内容を確認', results.slice(0,25).map(m => ({
+    label: (m.content || '画像のみ').slice(0,95), value: m.id,
+    description: ((m.has_image ? '画像あり ｜ ' : '') + (m.title || '自主提出') + ' ｜ ' + m.created_at).slice(0,95)
+  }))));
+  const buttons = [action('inbox', event.id, '更新'), action('request', event.id, '募集する')];
+  if (page) buttons.push(action('inbox', event.id + ':' + (page-1), '前へ'));
+  if (results.length > 25) buttons.push(action('inbox', event.id + ':' + (page+1), '次へ'));
+  return { content: `**${event.name}**\n${results.length ? 'このイベントへの提出と、イベント未指定の素材です。' : '確認待ちの素材はありません。'}`,
+    components: [...components,row(...buttons)] };
+}
+
+function preview(event, draftId, data, notice = '') {
+  const { weightedLength, valid } = twitterText.parseTweet(data.body);
+  const ready = data.body ? valid && data.body.length <= 1500 : !!data.image;
+  const buttons = [action('edit', draftId, '本文・画像を編集', 1)];
+  if (data.image || data.missing) buttons.push(action('remove', draftId, '画像を外す'));
+  buttons.push(action('dismiss', draftId, '見送る'));
+  const schedule = row(action('auto', draftId, '自動配置'), action('fixed', draftId, '日時指定'), action('count', draftId, '開催日から逆算'));
+  const components = [row(...buttons),schedule];
+  if (ready && data.rule && !data.missing) components.push(row(action('submit', draftId, '承認に送る', 3)));
+  components.push(back(event.id));
+  return {
+    content: [`**${event.name}｜投稿プレビュー**　${weightedLength} / 280`, notice,
+      data.missing && '元画像を取得できません。再添付するか「画像を外す」を押してください。',
+      !ready && '本文か画像を確認してください。', data.plan || '予約方法を選んでください。'].filter(Boolean).join('\n'),
+    embeds: [{ description: data.body || '（画像のみ）', image: data.image ? { url: data.image } : undefined }],
+    components
+  };
+}
+
+function modal(op, id, data) {
+  const custom_id = 'pr:save-' + op + ':' + id;
+  if (op === 'edit') {
+    const form = templateEditForm(data.body.slice(0,1500), !!data.image);
+    form.components[0].component.required = false;
+    return { ...form, custom_id };
+  }
+  const date = (name,label) => input(name, label, { required: true, description: dateHint, max_length: 16 });
+  if (op === 'request') return { custom_id, title: '素材を募集', components: [
+    input('title','募集内容',{ style: 2, max_length: 350, required: true }),date('deadline','提出締切')] };
+  if (op === 'fixed') return { custom_id, title: '日時指定', components: [date('fixed','公開日時')] };
+  if (op === 'count') return { custom_id, title: '開催日から逆算', components: [
+    input('days','開催の何日前に投稿しますか（18時公開）',{ required: true, max_length: 3 })] };
+  return { custom_id, title: '空き時間に自動配置', components: [
+    input('start','開始日時（省略で今から）',{ description: dateHint, max_length: 16 }),
+    input('end','期限（省略で開始から24時間）',{ description: dateHint, max_length: 16 })] };
+}
+
+async function plan(op, fields, event, env, services) {
+  const rule = { mode: op, fixedAt: null, startAt: null, endAt: null, daysBefore: null };
+  if (op === 'fixed') {
+    rule.fixedAt = parseDate(fields.fixed);
+    if (!(Date.parse(rule.fixedAt) > Date.now())) fail('未来の日時を指定してください。' + dateHint);
+    return { rule, plan: '日時指定　' + displayTime(rule.fixedAt) + ' JST' };
+  }
+  if (op === 'count') {
+    rule.mode = 'countdown';
+    rule.daysBefore = Number(fields.days);
+    if (!Number.isInteger(rule.daysBefore) || rule.daysBefore < 1 || rule.daysBefore > 365) fail('1〜365の日数を入力してください。');
+    const due = countdownDate({ date: event.event_date, days: rule.daysBefore });
+    if (!(Date.parse(due) > Date.now())) fail('開催日と日数を確認してください。');
+    return { rule, plan: '開催日から逆算　' + displayTime(due) + ' JST' };
+  }
+  rule.startAt = fields.start ? parseDate(fields.start) : new Date().toISOString();
+  if (!rule.startAt) fail(dateHint);
+  rule.endAt = fields.end ? parseDate(fields.end) : new Date(Date.parse(rule.startAt) + 86400000).toISOString();
+  const { issue, slot } = await checkWindow(env, services, rule.startAt, rule.endAt);
+  if (issue) fail(issue);
+  return { rule, plan: `自動配置　${displayTime(rule.startAt)}〜${displayTime(rule.endAt)} JST\n最初の候補　${displayTime(slot)} JST（承認時に再確認）` };
+}
+
+async function submit(i, env, services, event, draft, data) {
+  if (!data.rule || data.missing || (!data.body && !data.image) ||
+      (data.body && (!twitterText.parseTweet(data.body).valid || data.body.length > 1500))) fail('原稿と予約条件を確認してください。');
+  if (!env.DISCORD_APPROVAL_CHANNEL_ID?.trim()) fail('承認チャンネルを設定してください。');
+  const rule = data.rule;
+  if (rule.mode === 'auto') {
+    const { issue } = await checkWindow(env, services, rule.startAt, rule.endAt);
+    if (issue) fail(issue);
+  } else {
+    const due = rule.fixedAt || countdownDate({ date: event.event_date, days: rule.daysBefore });
+    if (event.event_date !== data.date || Date.parse(due) <= Date.now()) fail('開催日または予約日時を確認し、素材を開き直してください。');
+  }
+  let imageFile;
+  if (data.image) {
+    if (!env.BUFFER_ORGANIZATION_ID?.trim()) fail('Bufferの画像投稿設定を確認してください。');
+    try { imageFile = await services.downloadDiscordImage([data.image]); }
+    catch { fail('画像を取得できません。画像を再添付してください。'); }
+  }
+  const result = await submitMaterial(env.DB, draft.material_id, () => services.sendForApproval(env, {
+    id: draft.material_id, author: i.member.user.id, content: data.body, imageFile, eventId: event.id,
+    kind: null, preview: true, v2: true, scheduleRule: rule
+  }));
+  if (result.error) fail(result.error);
+  return { content: result.duplicate ? 'この素材は申請済みです。' : `「${event.name}」の投稿案を承認チャンネルへ送りました。`, components: [back(event.id)] };
+}
+
+async function handle(i, env, services, op, id, extra) {
+  const db = env.DB;
+  if (op === 'events') {
+    await services.eventsTable(db);
+    return events(db, Number(id || 0));
+  }
+  if (op === 'event' || op === 'channel') await setup(db);
+  const owner = i.member.user.id;
+  const selected = i.data.values?.[0];
+  const usesDraft = ['edit','remove','dismiss','confirm','auto','fixed','count','submit'].includes(op) ||
+    (op.startsWith('save-') && op !== 'save-request');
+  let draft;
+  if (usesDraft) {
+    draft = await db.prepare('SELECT * FROM publicity_drafts WHERE id=? AND owner_id=? AND channel_id=? AND expires>?')
+      .bind(id,owner,i.channel_id,Date.now()).first();
+    if (!draft) fail('プレビューの期限が切れました。素材一覧から開き直してください。');
+  }
+  const eventId = draft?.event_id ?? (op === 'event' ? selected : id);
+  if (!numeric(eventId)) fail('イベントを選び直してください。');
+  const event = await db.prepare(`SELECT e.*,c.channel_id FROM events e LEFT JOIN publicity_channels c ON c.event_id=e.id
+    WHERE e.id=?`).bind(eventId).first();
+  if (!event) fail('イベントが見つかりません。');
+  if (op === 'event') {
+    const current = event.channel_id ? `現在の広報チャンネル　<#${event.channel_id}>` : '広報チャンネルは未設定です。';
+    return { content: `**${event.name}**\n${current}\n選んだチャンネルに広報パネルを設置します。Botが閲覧・送信できる場所を選んでください。`,
+      components: [row({ type: 8, custom_id: 'pr:channel:' + event.id, channel_types: [0], placeholder: '広報チャンネルを選択' }),
+        ...(event.channel_id === i.channel_id ? [controls(event)] : [])] };
+  }
+  if (op === 'channel') return configure(i, env, event, selected);
+  if (event.channel_id !== i.channel_id) fail('現在の広報チャンネルから操作してください。');
+  if (op === 'edit') return { modal: modal(op,id,JSON.parse(draft.data)) };
+  if (op === 'save-request') {
+    const fields = modalFields(i.data.components);
+    const deadline = parseDate(fields.deadline);
+    if (!fields.title || !(Date.parse(deadline) > Date.now())) fail('募集内容と未来の締切を確認してください。' + dateHint);
+    await announce(env, '【' + event.name + '】' + fields.title, deadline, i.id, event.id);
+    return { content: '素材受付チャンネルに募集を送りました。', components: [controls(event)] };
+  }
+  await requestTables(db);
+  await materialsTable(db);
+  if (op === 'requests') {
+    const page = Number(extra || 0);
+    const { results } = await db.prepare(`SELECT a.*, COUNT(r.material_id) AS total FROM request_events q
+      JOIN material_requests a ON a.id=q.request_id LEFT JOIN material_responses r ON r.request_id=a.id
+      WHERE q.event_id=? GROUP BY a.id ORDER BY a.deadline DESC LIMIT 4 OFFSET ?`).bind(event.id,page*3).all();
+    const components = [];
+    const lines = results.slice(0,3).map((a,index) => {
+      const open = !a.closed && Date.parse(a.deadline) > Date.now();
+      if (open) components.push(row(action('close', event.id + ':' + a.id, (index+1) + ' を締め切る')));
+      return `${index+1}. ${a.title}\n${displayTime(a.deadline)} JST ｜ ${a.total}件 ｜ ${open ? '募集中' : '締切済み'}`;
+    });
+    const nav = [];
+    if (page) nav.push(action('requests', event.id + ':' + (page-1), '前へ'));
+    if (results.length > 3) nav.push(action('requests', event.id + ':' + (page+1), '次へ'));
+    if (nav.length) components.push(row(...nav));
+    return { content: lines.join('\n\n') || '募集はまだありません。', components: [...components,controls(event)] };
+  }
+  if (op === 'close') {
+    await db.prepare(`UPDATE material_requests SET closed=1 WHERE id=? AND id IN
+      (SELECT request_id FROM request_events WHERE event_id=?)`).bind(extra,event.id).run();
+    return { content: '募集を締め切りました。', components: [controls(event)] };
+  }
+  if (op === 'inbox') return inbox(db,event,Number(extra || 0));
+  const materialId = draft?.material_id ?? (op === 'pick' ? selected : extra);
+  const material = await db.prepare(`SELECT m.* ${source} AND m.id=?`).bind(event.id,materialId).first();
+  if (!material) fail('処理済みか別のイベントの素材です。素材一覧を更新してください。');
+  const data = draft ? JSON.parse(draft.data) : { body: material.content, date: event.event_date };
+  if (!draft && material.has_image) {
+    try { data.image = (await materialImageUrls(env,services,material))[0]; }
+    catch { data.missing = true; }
+  }
+  if (op === 'dismiss') return { content: '見送りを確定すると、提出者に通知されます。', components: [
+    row(action('confirm',id,'見送りを確定',4)),back(event.id)] };
+  if (op === 'confirm') {
+    const changed = await db.prepare("UPDATE materials SET status='dismissed' WHERE id=? AND status='new' AND account='main' RETURNING id")
+      .bind(materialId).first();
+    if (!changed) fail('処理済みです。');
+    await notifyAuthor(env,materialId,'今回は掲載を見送りました。ご協力ありがとうございました。');
+    return { content: '素材を見送りました。', components: [back(event.id)] };
+  }
+  if (op === 'submit') return submit(i,env,services,event,draft,data);
+  if (op === 'remove') {
+    delete data.image;
+    delete data.missing;
+  }
+  if (op === 'save-edit') {
+    const fields = modalFields(i.data.components);
+    data.body = fields.body || '';
+    if (fields.image) {
+      const image = i.data.resolved?.attachments?.[fields.image];
+      const issue = services.attachmentImageError(image);
+      if (issue) fail(issue[1]);
+      data.image = services.discordImageUrl(image.url);
+      if (!data.image) fail('画像を再添付してください。');
+      delete data.missing;
+    }
+  }
+  if (['save-auto','save-fixed','save-count'].includes(op)) {
+    Object.assign(data,await plan(op.slice(5),modalFields(i.data.components),event,env,services));
+    data.date = event.event_date;
+  }
+  // Immutable snapshots keep the submitted text identical to the selected preview.
+  await db.batch([
+    db.prepare('DELETE FROM publicity_drafts WHERE expires<=?').bind(Date.now()),
+    db.prepare('INSERT INTO publicity_drafts VALUES (?,?,?,?,?,?,?)')
+      .bind(i.id,event.id,materialId,owner,i.channel_id,JSON.stringify(data),Date.now()+3600000)
+  ]);
+  return preview(event,i.id,data, !draft ? `提出者 <@${material.author_id}>　[元の素材](https://discord.com/channels/${i.guild_id}/${material.channel_id}/${material.id})` : '');
+}
+
+export async function publicity(i,env,ctx,services) {
+  const [,op,id,extra] = i.data.custom_id.split(':');
+  const privateReply = content => ({ type: 4, data: { content, flags: 64, allowed_mentions: { parse: [] } } });
+  const role = env.DISCORD_WEB_MANAGER_ROLE_ID?.trim() || env.DISCORD_APPROVER_ROLE_ID;
+  if (!role || !i.member?.roles?.includes(role)) return privateReply('広報担当ロールが必要です。');
+  const errorMessage = error => {
+    if (error instanceof AdminError) return error.message;
+    console.error('Publicity action failed',op,error.name);
+    return '処理結果を確認できません。素材一覧と承認チャンネルを確認してください。';
+  };
+  if (['request','auto','fixed','count'].includes(op)) return { type: 9, data: modal(op,id) };
+  if (op === 'edit') {
+    try {
+      const result = await handle(i,env,services,op,id,extra);
+      return { type: 9, data: result.modal };
+    } catch (error) { return privateReply(errorMessage(error)); }
+  }
+  ctx.waitUntil(handle(i,env,services,op,id,extra)
+    .catch(error => ({ content: errorMessage(error) }))
+    .then(payload => services.editMessage(i,payload))
+    .catch(error => console.warn('Publicity reply failed',error.name)));
+  return { type: 5, data: { flags: 64 } };
+}

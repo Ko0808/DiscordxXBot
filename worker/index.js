@@ -7,6 +7,7 @@ import { COMPONENTS_V2, adminLink, card, discordAccount, panelHome, panelLaunche
 import { bufferQuery, channelPosts, countdownDate, countdownDays, displayTime, eventDateFromInput, publicationPlan } from './scheduling.js';
 import { selectAvailableSlot } from './slot-planner.js';
 import { handleAdmin } from './admin.js';
+import { publicity, alertTeam } from './publicity.js';
 import { saveMaterial, notifyAuthor } from './materials.js';
 import { AdminError, adminOrigin } from './admin-auth.js';
 
@@ -478,6 +479,9 @@ async function submitMention(interaction, env, { sourceId, author }) {
     const saved = await saveMaterial(env.DB, { id: sourceId, replyTo: message.message_reference?.message_id, author, channel: interaction.channel_id, content, attachmentId: attachments[0]?.id });
     if (saved?.closed) return finish("この募集は締め切りました。自主提出は返信せず新しいメンションで送ってください。");
     if (!saved) return finish('この素材はすでに受付済みです。');
+    if (message.message_reference?.message_id) {
+      await alertTeam(env,sourceId).catch(error => console.warn('Material alert failed',error.name));
+    }
     await finish('素材を受け付けました。広報担当者が内容を確認します。');
     await fetch(`https://discord.com/api/v10/channels/${interaction.channel_id}/messages/${interaction.message.id}`, {
       method: 'PATCH', redirect: 'manual', signal: AbortSignal.timeout(3000),
@@ -876,6 +880,10 @@ export default { async fetch(request, env, ctx) {
   if (i.type === 1) return response({ type: 1 });
   if (!env.DISCORD_GUILD_ID || i.guild_id !== env.DISCORD_GUILD_ID) return response(ephemeral('このサーバーでは利用できません。'));
   const action = i.data?.custom_id ?? '';
+  if ([3,5].includes(i.type) && action.startsWith('pr:')) {
+    return response(await publicity(i,env,ctx,{ eventsTable, editMessage, availableSlot, discordImageUrl,
+      attachmentImageError, downloadDiscordImage, sendForApproval }));
+  }
   const webOrigin = adminOrigin(env);
   if (webOrigin && i.type === 2 && ['イベント登録', 'イベント一覧', 'イベント削除', 'テンプレート'].includes(i.data?.name)) {
     const route = ({

@@ -53,6 +53,10 @@ test('メンションした本人の素材だけを広報の確認待ちに保�
     });
     if (url === image) return new Response(actualBytes);
     if (url === 'https://discord.com/api/v10/channels/200/messages') {
+      if (typeof options.body === 'string') {
+        calls.defaultAlert = JSON.parse(options.body);
+        return Response.json({ id: '449' });
+      }
       assert.equal(options.body.get('files[0]').name, 'post.png');
       calls.review.push(JSON.parse(options.body.get('payload_json')));
       return Response.json({ id: '450' });
@@ -142,6 +146,14 @@ test('メンションした本人の素材だけを広報の確認待ちに保�
   await press(requestModal.data.custom_id, fields({ title: '試食写真', deadline: '2035-12-19 12:00' }));
   assert.match(calls.request.content, /試食写真/);
   assert.equal(database.prepare("SELECT event_id FROM request_events WHERE request_id='560'").get().event_id, '430');
+  database.exec("DELETE FROM publicity_channels WHERE event_id='430'");
+  const { alertTeam } = await import('../worker/publicity.js');
+  database.exec("INSERT INTO material_responses VALUES ('311','560')");
+  await alertTeam(env, '311');
+  assert.equal(calls.defaultAlert.components[0].components[0].custom_id, 'pr:open:430:311');
+  await press('pr:inbox:430', {}, '200');
+  assert.match(calls.reply.content, /試食会/);
+  await configure('600');
   await interact({ ...picker, id: '850', message: { ...picker.message, message_reference: { message_id: '310' } },
     data: { custom_id: 'intake:310:789' } });
   assert.equal(calls.alerts.length, 1);

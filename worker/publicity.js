@@ -4,6 +4,7 @@ import { announce, notifyAuthor, requestTables, materialsTable, send, submitMate
 import { checkWindow, jstInput, materialImageUrls } from './admin.js';
 import { AdminError } from './admin-auth.js';
 import { countdownDate, displayTime } from './scheduling.js';
+import { defaultPublicityChannel, publicityChannelsTable, savePublicityChannel } from './publicity-channels.js';
 
 const numeric = value => /^\d{1,22}$/.test(value ?? '');
 const fail = message => { throw new AdminError(400, message); };
@@ -14,12 +15,10 @@ const select = (id, placeholder, options) => row({ type: 3, custom_id: id, place
 const back = id => row(action('inbox', id, '素材一覧へ'));
 
 async function setup(db) {
-  await db.batch([
-    db.prepare('CREATE TABLE IF NOT EXISTS publicity_channels (event_id TEXT PRIMARY KEY, channel_id TEXT NOT NULL)'),
-    db.prepare(`CREATE TABLE IF NOT EXISTS publicity_drafts (
+  await publicityChannelsTable(db);
+  await db.prepare(`CREATE TABLE IF NOT EXISTS publicity_drafts (
       id TEXT PRIMARY KEY, event_id TEXT NOT NULL, material_id TEXT NOT NULL, owner_id TEXT NOT NULL,
-      channel_id TEXT NOT NULL, data TEXT NOT NULL, expires INTEGER NOT NULL)`)
-  ]);
+      channel_id TEXT NOT NULL, data TEXT NOT NULL, expires INTEGER NOT NULL)`).run();
 }
 
 export async function alertTeam(env, materialId) {
@@ -28,8 +27,9 @@ export async function alertTeam(env, materialId) {
   await requestTables(db);
   const route = await db.prepare(`SELECT e.id,e.name,c.channel_id FROM material_responses r
     JOIN request_events q ON q.request_id=r.request_id JOIN events e ON e.id=q.event_id
-    JOIN publicity_channels c ON c.event_id=e.id WHERE r.material_id=?`).bind(materialId).first();
-  if (route) await send(env, route.channel_id, {
+    LEFT JOIN publicity_channels c ON c.event_id=e.id WHERE r.material_id=?`).bind(materialId).first();
+  const channelId = route?.channel_id || defaultPublicityChannel(env);
+  if (route && channelId) await send(env, channelId, {
     content: `「${route.name}」に素材が届きました。`,
     components: [row(action('open', route.id + ':' + materialId, '素材を確認', 1))]
   });
@@ -61,8 +61,7 @@ async function configure(i, env, event, channel) {
     content: `**${event.name}｜広報**　${event.event_date}\n広報担当者はここで素材の募集・編集と承認依頼ができます。`,
     components: [controls(event)]
   });
-  await env.DB.prepare(`INSERT INTO publicity_channels VALUES (?,?)
-    ON CONFLICT(event_id) DO UPDATE SET channel_id=excluded.channel_id`).bind(event.id, channel).run();
+  await savePublicityChannel(env.DB, event.id, channel).run();
   return { content: `「${event.name}」の広報パネルを <#${channel}> に設置しました。` };
 }
 
@@ -195,11 +194,15 @@ async function handle(i, env, services, op, id, extra) {
   const event = await db.prepare(`SELECT e.*,c.channel_id FROM events e LEFT JOIN publicity_channels c ON c.event_id=e.id
     WHERE e.id=?`).bind(eventId).first();
   if (!event) fail('イベントが見つかりません。');
+  const usesDefault = !event.channel_id;
+  event.channel_id ||= defaultPublicityChannel(env);
   if (op === 'event') {
-    const current = event.channel_id ? `現在の広報チャンネル　<#${event.channel_id}>` : '広報チャンネルは未設定です。';
-    return { content: `**${event.name}**\n${current}\n選んだチャンネルに広報パネルを設置します。Botが閲覧・送信できる場所を選んでください。`,
+    const current = event.channel_id ? `現在の広報チャンネル　<#${event.channel_id}>${usesDefault ? '（承認チャンネル）' : ''}` : '広報チャンネルは未設定です。';
+    return { content: `**${event.name}**\n${current}\n通知先を変更する場合は、Botが閲覧・送信できるチャンネルを選んでください。選択先に広報パネルを設置します。`,
       components: [row({ type: 8, custom_id: 'pr:channel:' + event.id, channel_types: [0], placeholder: '広報チャンネルを選択' }),
-        ...(event.channel_id === i.channel_id ? [controls(event)] : [])] };
+        ...(event.channel_id === i.channel_id ? [controls(event)] : event.channel_id ? [row({
+          type: 2, style: 5, label: '広報チャンネルを開く', url: `https://discord.com/channels/${i.guild_id}/${event.channel_id}`
+        })] : [])] };
   }
   if (op === 'channel') return configure(i, env, event, selected);
   if (event.channel_id !== i.channel_id) fail('現在の広報チャンネルから操作してください。');

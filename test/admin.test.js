@@ -62,6 +62,9 @@ test('WebでDiscordログインし、現在のロールでイベントと共通�
       return Response.json({ access_token: 'secret-access-token', expires_in: 600 });
     }
     if (String(url).endsWith('/users/@me')) return Response.json({ id: '789', username: '<admin>' });
+    if (String(url).endsWith('/guilds/123/channels')) return Response.json([
+      { id: '888', name: '広報', type: 0 }, { id: '889', name: '音声チャンネル', type: 2 }
+    ]);
     if (String(url).endsWith('/guilds/123/members/789')) {
       assert.equal(options.headers.authorization, 'Bot mock-bot');
       memberChecks++;
@@ -134,9 +137,20 @@ test('WebでDiscordログインし、現在のロールでイベントと共通�
   roles = [];
   assert.equal((await call('/admin/events/new', form(fields))).status, 403);
   roles = ['77'];
+  assert.equal((await call('/admin/events/new', form({ ...fields, publicity_channel: '889' }))).status, 400);
+  const eventFormHtml = await (await call('/admin/events/new')).text();
+  assert.match(eventFormHtml, /承認チャンネル（デフォルト）/);
+  assert.match(eventFormHtml, /value="888">#広報/);
+  assert.doesNotMatch(eventFormHtml, /音声チャンネル/);
   const created = await call('/admin/events/new', form(fields));
   assert.equal(created.status, 303);
   const eventId = db.prepare('SELECT id FROM events').get().id;
+  assert.match(await (await call('/admin/events/' + eventId)).text(), /discord.com\/channels\/123\/2222/);
+  assert.equal((await call('/admin/events/' + eventId, form({ ...fields, publicity_channel: '888' }))).status, 303);
+  assert.match(await (await call('/admin/events/' + eventId + '?edit=1')).text(), /value="888" selected/);
+  assert.match(await (await call('/admin/events/' + eventId)).text(), /discord.com\/channels\/123\/888/);
+  assert.equal((await call('/admin/events/' + eventId, form({ ...fields, publicity_channel: '' }))).status, 303);
+  assert.equal(db.prepare('SELECT count(*) AS count FROM publicity_channels').get().count, 0);
   assert.match(await (await call(`/admin/compose?event=${eventId}&kind=announcement`)).text(), /ホール/);
   const template = await call(`/admin/template-text?event=${eventId}&kind=announcement`);
   assert.match((await template.json()).content, /ホール/);

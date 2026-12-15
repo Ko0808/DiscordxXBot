@@ -4,6 +4,7 @@ import { bufferQuery, countdownDays, eventDateFromInput, localDate } from './sch
 import { TEMPLATES } from './event-ui.js';
 import { calendar, compose, entrance, eventDetail, eventForm, h, page, postDetail, postsPage, templatesPage, materialsPage } from './admin-view.js';
 import { materialsTable, requestTables, announce, revisionTable, notifyAuthor, submitMaterial } from './materials.js';
+import { defaultPublicityChannel, guildTextChannels, publicityChannelsTable, savePublicityChannel } from './publicity-channels.js';
 
 const numeric = value => typeof value === 'string' && /^\d{1,22}$/.test(value);
 const newId = () => ((BigInt(Date.now()) << 24n) | BigInt(crypto.getRandomValues(new Uint32Array(1))[0] & 0xffffff)).toString();
@@ -275,34 +276,59 @@ async function adminPage(request, url, env, services, user, ctx) {
   const eventRoute = /^\/admin\/events\/(new|\d{1,22})$/.exec(path);
   if (eventRoute) {
     await services.eventsTable(env.DB);
+    await publicityChannelsTable(env.DB);
     const create = eventRoute[1] === 'new';
     const event = create ? null : await findEvent(env.DB, eventRoute[1]);
     if (!create && !event) throw new AdminError(404, 'イベントが見つかりません。');
+    const channel = event && await env.DB.prepare('SELECT channel_id FROM publicity_channels WHERE event_id = ?').bind(event.id).first();
+    if (event) event.publicity_channel = channel?.channel_id ?? '';
     const canEdit = user.manager || event?.created_by === user.id;
     if (postRequest || create || url.searchParams.has('edit')) {
       if (!canEdit) throw new AdminError(403, 'イベントの管理には担当ロールが必要です。');
-      if (!postRequest) return render(create ? 'イベントを登録' : 'イベントを編集', 'events', eventForm(event));
+      const loadChannels = async () => {
+        try { return { channels: await guildTextChannels(env) }; }
+        catch (error) {
+          if (!(error instanceof AdminError)) throw error;
+          return { channels: [], channelNotice: error.message };
+        }
+      };
+      if (!postRequest) {
+        return render(create ? 'イベントを登録' : 'イベントを編集', 'events', eventForm(event, await loadChannels()));
+      }
       const form = await readForm(request);
       if (event && string(form, 'action') === 'delete') {
-        await env.DB.prepare('DELETE FROM events WHERE id = ?').bind(event.id).run();
+        await env.DB.batch([env.DB.prepare('DELETE FROM events WHERE id = ?').bind(event.id),
+          savePublicityChannel(env.DB,event.id,'')]);
         return redirectTo('/admin?notice=deleted');
       }
-      const values = { id: event?.id, name: string(form, 'name'), event_date: eventDateFromInput(string(form, 'date')), location: string(form, 'location') };
+      const channelId = form.has('publicity_channel') ? string(form, 'publicity_channel') : event?.publicity_channel ?? '';
+      const values = { id: event?.id, name: string(form, 'name'), event_date: eventDateFromInput(string(form, 'date')),
+        location: string(form, 'location'), publicity_channel: channelId };
       if (!values.name || values.name.length > 100 || !values.event_date || values.location.length > 100) {
-        return render('イベントを保存', 'events', eventForm(values), { notice: 'イベント名、開催日、場所を確認してください。', issue: true, status: 400 });
+        return render('イベントを保存', 'events', eventForm(values, await loadChannels()), { notice: 'イベント名、開催日、場所を確認してください。', issue: true, status: 400 });
+      }
+      if (channelId && channelId !== event?.publicity_channel) {
+        const options = await loadChannels();
+        if (!options.channels.some(item => item.id === channelId)) {
+          return render('イベントを保存', 'events', eventForm(values, options), {
+            notice: options.channelNotice || 'このサーバーのテキストチャンネルを選択してください。',
+            issue: true, status: options.channelNotice ? 503 : 400
+          });
+        }
       }
       const id = event?.id ?? newId();
-      if (event) {
-        await env.DB.prepare('UPDATE events SET name = ?, event_date = ?, location = ? WHERE id = ?').bind(values.name, values.event_date, values.location, id).run();
-      } else {
-        await env.DB.prepare('INSERT INTO events (id, name, event_date, location, created_by) VALUES (?, ?, ?, ?, ?)').bind(id, values.name, values.event_date, values.location, user.id).run();
-      }
+      const save = event
+        ? env.DB.prepare('UPDATE events SET name = ?, event_date = ?, location = ? WHERE id = ?').bind(values.name, values.event_date, values.location, id)
+        : env.DB.prepare('INSERT INTO events (id, name, event_date, location, created_by) VALUES (?, ?, ?, ?, ?)').bind(id, values.name, values.event_date, values.location, user.id);
+      await env.DB.batch([save,savePublicityChannel(env.DB,id,channelId)]);
       return redirectTo(`/admin/events/${id}?notice=saved`);
     }
     await services.eventLinksTable(env.DB);
     const posts = await env.DB.prepare(`SELECT p.id, p.content, p.status, p.error, l.template_kind FROM posts p JOIN post_event_links l ON l.post_id = p.id
       WHERE l.event_id = ? AND p.account = 'main' AND (? = 1 OR p.author_id = ?) ORDER BY p.created_at DESC, p.id DESC LIMIT 24`).bind(event.id, roleAllowed(user), user.id).all();
-    return render(event.name, 'events', eventDetail(event, posts.results, canEdit));
+    const channelId = event.publicity_channel || defaultPublicityChannel(env);
+    const publicityUrl = channelId ? `https://discord.com/channels/${env.DISCORD_GUILD_ID.trim()}/${channelId}` : '';
+    return render(event.name, 'events', eventDetail(event, posts.results, canEdit, publicityUrl));
   }
   if (path === '/admin/templates') {
     if (postRequest) {
@@ -470,7 +496,7 @@ export async function handleAdmin(request, env, services, ctx) {
     if (request.method === 'GET' && url.pathname === '/admin/callback') return await completeLogin(request, env);
     if (request.method === 'POST' && url.pathname === '/admin/logout') return await signOut(request, env);
     user = await signedInMember(request, env, ctx);
-    if (!user) return page({ title: '広報管理', status: 401, main: entrance('広報管理', 'イベントや投稿計画をWebで管理できます。Discordで素材を確認するときは「/広報パネル」から「イベント別の広報」を開いてください。') });
+    if (!user) return page({ title: '広報管理', status: 401, main: entrance('広報管理', 'イベントの作成・編集画面で広報チャンネルを指定できます。Discordで素材を確認するときは「/広報パネル」から「イベント別の広報」を開いてください。') });
     return await adminPage(request, url, env, services, user, ctx);
   } catch (error) {
     if (!(error instanceof AdminError)) console.error('Web admin failed', error.name);

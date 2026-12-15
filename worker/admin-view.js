@@ -102,19 +102,28 @@ export function calendar({ month, today, events, canManage, counts, recent }) {
   </div>`;
 }
 
-export function eventForm(event) {
+export function eventForm(event, { channels = [], channelNotice = '' } = {}) {
   const title = event?.id ? 'イベントを編集' : 'イベントを登録';
   return `${heading(title, '開催日はカレンダーから選べます。')}
   <form class="surface form inset narrow" method="post" action="${event?.id ? eventLink(event) : '/admin/events/new'}">
     <label>イベント名<input name="name" required maxlength="100" value="${h(event?.name)}"></label>
     <label>開催日<input type="date" name="date" required value="${h(event?.event_date)}"></label>
     <label>場所 <span class="muted">任意</span><input name="location" maxlength="100" value="${h(event?.location)}"></label>
+    <label>広報チャンネル<select name="publicity_channel">
+      <option value="">承認チャンネル（デフォルト）</option>
+      ${event?.publicity_channel && !channels.some(channel => channel.id === event.publicity_channel)
+        ? `<option value="${h(event.publicity_channel)}" selected>現在の選択（${h(event.publicity_channel)}）</option>` : ''}
+      ${channels.map(channel => `<option value="${h(channel.id)}"${channel.id === event?.publicity_channel ? ' selected' : ''}>#${h(channel.name)}</option>`).join('')}
+    </select></label>
+    <p class="muted">募集への返信が届く場所です。Botが閲覧・送信できるチャンネルを選んでください。</p>
+    ${channelNotice ? `<p class="notice">${h(channelNotice)}</p>` : ''}
     <div class="actions"><button class="primary" type="submit">保存する</button><a class="button" href="${event?.id ? eventLink(event) : '/admin'}">戻る</a></div>
   </form>`;
 }
 
-export function eventDetail(event, posts, canManage) {
+export function eventDetail(event, posts, canManage, publicityUrl) {
   return `${heading(event.name, `${event.event_date}${event.location ? ' ／ ' + event.location : ''}`, canManage ? primary(eventLink(event) + '?edit=1', '編集する') : '')}
+  ${publicityUrl ? `<p><a class="text-link" href="${h(publicityUrl)}">Discordの広報チャンネルを開く</a>${event.publicity_channel ? '' : '（承認チャンネル）'}</p>` : ''}
   <div class="event-plans">${Object.entries(TEMPLATES).map(([kind, template]) => {
     const matches = posts.filter(post => post.template_kind === kind);
     return `<section class="surface inset plan"><h2>${h(template.title)}</h2>

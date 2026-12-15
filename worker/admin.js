@@ -351,12 +351,13 @@ async function adminPage(request, url, env, services, user) {
   throw new AdminError(404, 'ページが見つかりません。');
 }
 
-export async function handleAdmin(request, env, services) {
+export async function handleAdmin(request, env, services, ctx) {
   const url = new URL(request.url);
   let user;
   try {
     const origin = adminOrigin(env);
-    if (!origin || !numeric(env.DISCORD_APPLICATION_ID?.trim()) || !env.DISCORD_CLIENT_SECRET?.trim()) {
+    if (!origin || !numeric(env.DISCORD_APPLICATION_ID?.trim()) || !env.DISCORD_CLIENT_SECRET?.trim() ||
+        !numeric(env.DISCORD_GUILD_ID?.trim()) || !env.DISCORD_BOT_TOKEN?.trim()) {
       return page({ title: '広報管理', status: 503, main: entrance('広報管理を準備中', 'Discordログインの設定が必要です。', false) });
     }
     if (url.origin !== origin) return redirectTo(origin + '/admin');
@@ -364,15 +365,18 @@ export async function handleAdmin(request, env, services) {
     if (request.method === 'POST' && request.headers.get('origin') !== origin) throw new AdminError(403, '画面を開き直して、もう一度操作してください。');
     if (request.method === 'GET' && url.pathname === '/admin/login') return await beginLogin(env);
     if (request.method === 'GET' && url.pathname === '/admin/callback') return await completeLogin(request, env);
-    if (request.method === 'POST' && url.pathname === '/admin/logout') return signOut();
-    user = await signedInMember(request, env);
+    if (request.method === 'POST' && url.pathname === '/admin/logout') return await signOut(request, env);
+    user = await signedInMember(request, env, ctx);
     if (!user) return page({ title: '広報管理', status: 401, main: entrance('広報管理', 'Discordでログインして、イベントと投稿計画を開きます。') });
     return await adminPage(request, url, env, services, user);
   } catch (error) {
     if (!(error instanceof AdminError)) console.error('Web admin failed', error.name);
     const message = error instanceof AdminError ? error.message : '処理を確認できませんでした。少し待ってから投稿状況を確認してください。';
-    const main = user ? `<section class="surface inset"><h1>操作を完了できませんでした</h1><p>${h(message)}</p>
+    const retryInApp = error.status === 503 && url.pathname !== '/admin/callback';
+    const main = user || retryInApp ? `<section class="surface inset"><h1>操作を完了できませんでした</h1><p>${h(message)}</p>
       <a class="button" href="/admin">広報管理へ戻る</a></section>` : entrance('広報管理', message);
-    return page({ title: '広報管理', user, status: error instanceof AdminError ? error.status : 500, main });
+    const result = page({ title: '広報管理', user, status: error instanceof AdminError ? error.status : 500, main });
+    if (error.retryAfter) result.headers.set('Retry-After', String(error.retryAfter));
+    return result;
   }
 }

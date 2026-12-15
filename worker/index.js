@@ -822,7 +822,7 @@ async function webDecision(env, { id, status, reason, eventId }) {
 export default { async fetch(request, env, ctx) {
   const path = new URL(request.url).pathname;
   if (path === '/admin' || path.startsWith('/admin/')) {
-    return handleAdmin(request, env, { sendForApproval, webReview, webDecision, eventsTable, eventLinksTable, imageFileFromBytes, downloadDiscordImage, discordImageUrl });
+    return handleAdmin(request, env, { sendForApproval, webReview, webDecision, eventsTable, eventLinksTable, imageFileFromBytes, downloadDiscordImage, discordImageUrl }, ctx);
   }
   if (request.method !== 'POST' || path !== '/interactions') return new Response('Not found', { status: 404 });
   const raw = await request.arrayBuffer();

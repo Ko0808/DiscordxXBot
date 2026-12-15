@@ -34,14 +34,23 @@ PowerShellで `powershell -ExecutionPolicy Bypass -File .\scripts\register-comma
 
 ## Web広報管理
 
-Cloudflareの本番Workerを使います。たとえばWorkerが `https://discordxxbot.kouperc2004.workers.dev` なら、入口は `https://discordxxbot.kouperc2004.workers.dev/admin` です。
+Cloudflareの本番Workerを使います。たとえばWorkerが `https://discordxxbot.fortuneko.workers.dev` なら、入口は `https://discordxxbot.fortuneko.workers.dev/admin` です。
 
-1. Discord Developer Portalで現在のBotと同じアプリを開き、**OAuth2 → Redirects** に `https://discordxxbot.kouperc2004.workers.dev/admin/callback` を登録します。別のドメインを使う場合はWorkerの実際のURLに合わせます。
+1. Discord Developer Portalで現在のBotと同じアプリを開き、**OAuth2 → Redirects** に `https://discordxxbot.fortuneko.workers.dev/admin/callback` を登録します。別のドメインを使う場合はWorkerの実際のURLに合わせます。
 2. CloudflareのWorkerに `ADMIN_ORIGIN` と `DISCORD_APPLICATION_ID` を **Text** として設定します。前者はWorkerのHTTPS URLのホストまで、後者はDiscord Developer PortalのApplication IDです。
 3. 同じWorkerにOAuth2のClient Secretを `DISCORD_CLIENT_SECRET` として **Secret** で設定し、デプロイします。
 4. `/広報パネル 設置:true` で案内を再設置し、Webのログインを確認します。
 
-Discordサーバーに所属している人はWebでログインして投稿を申請できます。`DISCORD_APPROVER_ROLE_ID` を持つ人は、DiscordとWebのどちらでも同じ申請を承認・差し戻しできます。Webのイベント登録とテンプレート編集も、初期設定では同じロールで行えます。管理だけ別のロールに割り当てる場合は、そのIDを `DISCORD_WEB_MANAGER_ROLE_ID` に設定します。各操作でDiscordの現在のロールを確認します。
+Discordサーバーに所属している人はWebでログインして投稿を申請できます。`DISCORD_APPROVER_ROLE_ID` を持つ人は、DiscordとWebのどちらでも同じ申請を承認・差し戻しできます。Webのイベント登録とテンプレート編集も、初期設定では同じロールで行えます。管理だけ別のロールに割り当てる場合は、そのIDを `DISCORD_WEB_MANAGER_ROLE_ID` に設定します。投稿や承認、編集、削除の直前には現在のロールをBotで確認します。
+
+### Webログインと権限確認
+
+Discord OAuth2 は本人確認（`identify`）に使います。所属とロールは同じサーバーに参加しているBotが個別に確認します。既存の `DISCORD_BOT_TOKEN` と `DISCORD_GUILD_ID` を使います。Webの権限確認はPCのメンション受付プロセスに依存しません。
+
+- 初回ログイン時にD1のセッション・権限・待機時間のテーブルを自動作成します。旧方式から切り替わったら一度ログインし直してください。既存の投稿や素材はそのままです。
+- セッションは最長8時間有効です。ブラウザーにはランダムなID、D1にはそのハッシュなどを保存し、DiscordのOAuthトークンはログイン処理後に保存しません。ログアウト時にそのセッションを失効させます。
+- 閲覧時はD1に保存したロールを最長60秒使います。30秒経過後の閲覧時にバックグラウンドで更新し、60秒を過ぎたら再確認が完了してから表示します。文字数の計算はログイン状態だけを確認します。
+- Discordが権限確認を制限した場合、指定の待ち時間をサーバー単位で共有します。権限を確認できない状態での更新は行いません。表示された秒数が経過したら操作をやり直してください。
 
 Web管理画面の「イベント計画」は月別カレンダーから開催日を選べます。イベント詳細で、告知・リマインダー・レポートの原稿状況を確認できます。開催日を変更したときは、すでにBufferに登録された関連投稿の予定も確認します。
 

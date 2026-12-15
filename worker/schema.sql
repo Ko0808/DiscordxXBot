@@ -59,8 +59,27 @@ CREATE TABLE IF NOT EXISTS post_schedule_rules (
   mode TEXT NOT NULL, start_at TEXT, end_at TEXT, fixed_at TEXT, days_before INTEGER
 );
 
-CREATE TABLE IF NOT EXISTS discord_member_cache (
-  cache_key TEXT PRIMARY KEY,
-  member_json TEXT NOT NULL,
+CREATE TABLE IF NOT EXISTS admin_sessions (
+  session_hash TEXT PRIMARY KEY,
+  guild_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  display_name TEXT NOT NULL,
   expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS admin_sessions_expiry ON admin_sessions(expires_at);
+CREATE INDEX IF NOT EXISTS admin_sessions_member ON admin_sessions(guild_id, user_id);
+
+CREATE TABLE IF NOT EXISTS admin_members (
+  guild_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  roles TEXT NOT NULL DEFAULT '[]',
+  nick TEXT,
+  checked_at INTEGER NOT NULL DEFAULT 0,
+  lease_until INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (guild_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS admin_member_limits (
+  guild_id TEXT PRIMARY KEY,
+  retry_at INTEGER NOT NULL
 );

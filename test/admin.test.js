@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import worker from '../worker/index.js';
 
-test('WebでDiscordログインし、現在のロールでイベントと共通の承認処理を使う', async t => {
+function adminDatabase(t) {
   const db = new DatabaseSync(':memory:');
   t.after(() => db.close());
   db.exec(readFileSync(new URL('../worker/schema.sql', import.meta.url), 'utf8'));
@@ -27,6 +27,11 @@ test('WebでDiscordログインし、現在のロールでイベントと共通�
       throw error;
     }
   } };
+  return { db, target };
+}
+
+test('WebでDiscordログインし、現在のロールでイベントと共通の承認処理を使う', async t => {
+  const { db, target } = adminDatabase(t);
   const origin = 'https://pr.example.org';
   const env = {
     ADMIN_ORIGIN: origin, DISCORD_APPLICATION_ID: '1111', DISCORD_CLIENT_SECRET: 'test-secret',
@@ -53,7 +58,11 @@ test('WebでDiscordログインし、現在のロールでイベントと共通�
       return Response.json({ access_token: 'secret-access-token', expires_in: 600 });
     }
     if (String(url).endsWith('/users/@me')) return Response.json({ id: '789', username: '<admin>' });
-    if (String(url).endsWith('/users/@me/guilds/123/member')) { memberChecks++; return rateLimited ? Response.json({}, { status: 429 }) : Response.json({ roles }); }
+    if (String(url).endsWith('/guilds/123/members/789')) {
+      assert.equal(options.headers.authorization, 'Bot mock-bot');
+      memberChecks++;
+      return rateLimited ? Response.json({ retry_after: 12.2 }, { status: 429 }) : Response.json({ roles, user: { id: '789' } });
+    }
     if (url === 'https://discord.com/api/v10/channels/100/messages/301') return Response.json({ author: { id: '999' }, attachments: [{ id: '302', url: attachmentUrl }] });
     if (url === 'https://discord.com/api/v10/channels/2222/messages') {
       const payload = typeof options.body === 'string' ? JSON.parse(options.body) : JSON.parse(options.body.get('payload_json'));
@@ -90,7 +99,7 @@ test('WebでDiscordログインし、現在のロールでイベントと共通�
   assert.equal((await call('/admin')).status, 401);
   const login = await call('/admin/login');
   const auth = new URL(login.headers.get('location'));
-  assert.equal(auth.searchParams.get('scope'), 'identify guilds.members.read');
+  assert.equal(auth.searchParams.get('scope'), 'identify');
   assert.equal(auth.searchParams.get('code_challenge_method'), 'S256');
   const stateCookie = login.headers.getSetCookie()[0].split(';')[0];
   assert.equal((await call('/admin/callback?code=abc&state=invalid', { headers: { cookie: stateCookie } })).status, 400);
@@ -104,6 +113,7 @@ test('WebでDiscordログインし、現在のロールでイベントと共通�
   session = sessionHeader.split(';')[0];
   assert.match(await (await call('/admin')).text(), /&lt;admin&gt;/);
   const checksAfterFirstPage = memberChecks;
+  assert.equal(checksAfterFirstPage, 1);
   await call('/admin');
   assert.equal(memberChecks, checksAfterFirstPage);
   assert.equal((await call('/admin/length', form({ content: 'test' }))).status, 200);
@@ -180,4 +190,100 @@ test('WebでDiscordログインし、現在のロールでイベントと共通�
   const limited = await call('/admin/events/new', form(fields));
   assert.equal(limited.status, 503);
   assert.match(await limited.text(), /一時的に制限/);
+  assert.equal(limited.headers.get('retry-after'), '13');
+  const checksAtLimit = memberChecks;
+  assert.equal((await call('/admin/events/new', form(fields))).status, 503);
+  assert.equal((await call('/admin/materials')).status, 200);
+  assert.equal(memberChecks, checksAtLimit);
+  assert.equal(db.prepare('SELECT COUNT(*) AS count FROM events').get().count, 1);
+});
+
+async function loginFixture(t) {
+  const { db, target } = adminDatabase(t);
+  // Simulate a deployed database before upgrading. The first login must bootstrap the schema.
+  db.exec('DROP TABLE admin_sessions; DROP TABLE admin_members; DROP TABLE admin_member_limits;');
+  const origin = 'https://pr.example.org';
+  const env = {
+    ADMIN_ORIGIN: origin, DISCORD_APPLICATION_ID: '1111', DISCORD_CLIENT_SECRET: 'test-secret',
+    DISCORD_GUILD_ID: '123', DISCORD_WEB_MANAGER_ROLE_ID: '88', DISCORD_APPROVER_ROLE_ID: '77',
+    DISCORD_BOT_TOKEN: 'mock-bot', DB: target
+  };
+  const api = { calls: 0, roles: ['88'], status: 200 };
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url.endsWith('/oauth2/token')) return Response.json({ access_token: 'oauth-token', expires_in: 600 });
+    if (url.endsWith('/users/@me')) {
+      assert.equal(options.headers.authorization, 'Bearer oauth-token');
+      return Response.json({ id: '789', username: 'editor' });
+    }
+    assert.equal(url, 'https://discord.com/api/v10/guilds/123/members/789');
+    assert.equal(options.headers.authorization, 'Bot mock-bot');
+    api.calls++;
+    if (api.status !== 200) return Response.json({}, { status: api.status, headers: { 'Retry-After': '20' } });
+    return Response.json({ roles: api.roles, user: { id: '789' } });
+  });
+  const pending = [];
+  const request = (path, cookie, method = 'GET') => worker.fetch(new Request(origin + path, {
+    method, headers: { origin, cookie }, body: method === 'POST' ? new URLSearchParams({ content: 'test' }) : undefined
+  }), env, { waitUntil: promise => pending.push(promise) });
+  async function login() {
+    const start = await request('/admin/login', '');
+    const state = new URL(start.headers.get('location')).searchParams.get('state');
+    const callback = await request('/admin/callback?code=test&state=' + state, start.headers.get('set-cookie').split(';')[0]);
+    assert.equal(callback.status, 303);
+    return callback.headers.getSetCookie().find(value => value.startsWith('__Host-pr_session=')).split(';')[0];
+  }
+  const cookie = await login();
+  return { db, api, login, cookie, request, drain: () => Promise.all(pending.splice(0)) };
+}
+
+test('連続閲覧、複数タブ、期限切れ直後の同時アクセスでも所属確認は1回ずつ', async t => {
+  const { db, api, request, cookie, drain } = await loginFixture(t);
+  const pages = () => Promise.all(Array.from({ length: 30 }, (_, i) => i % 2
+    ? request('/admin/materials', cookie) : request('/admin/length', cookie, 'POST')));
+  assert.ok((await pages()).every(r => r.status === 200));
+  assert.equal(api.calls, 1);
+  db.exec('UPDATE admin_members SET checked_at = checked_at - 35000');
+  assert.ok((await pages()).every(r => r.status === 200));
+  await drain();
+  assert.equal(api.calls, 2);
+  db.exec('UPDATE admin_members SET checked_at = checked_at - 65000');
+  assert.ok((await pages()).every(r => r.status === 200));
+  assert.equal(api.calls, 3);
+});
+
+test('Discord制限中も文字数確認は継続し、権限の期限切れ後は保留、解除後は自動復帰', async t => {
+  const { db, api, request, cookie, drain } = await loginFixture(t);
+  api.status = 429;
+  db.exec('UPDATE admin_members SET checked_at = checked_at - 35000');
+  assert.equal((await request('/admin/materials', cookie)).status, 200);
+  await drain();
+  db.exec('UPDATE admin_members SET checked_at = checked_at - 30000');
+  const res = await request('/admin/materials', cookie);
+  assert.equal(res.status, 503);
+  assert.ok(Number(res.headers.get('retry-after')) > 0);
+  assert.doesNotMatch(await res.text(), /Discordでログイン/);
+  assert.equal((await request('/admin/length', cookie, 'POST')).status, 200);
+  assert.equal(api.calls, 2);
+  db.exec('UPDATE admin_member_limits SET retry_at = 0');
+  api.status = 200;
+  assert.equal((await request('/admin/materials', cookie)).status, 200);
+  assert.equal(api.calls, 3);
+});
+
+test('ログアウト・期限切れ・別端末で検知した退会後にはセッションを再利用できない', async t => {
+  const { db, api, request, cookie, login } = await loginFixture(t);
+  assert.equal((await request('/admin/logout', cookie, 'POST')).status, 303);
+  assert.equal((await request('/admin', cookie)).status, 401);
+  const expired = await login();
+  db.exec('UPDATE admin_sessions SET expires_at = 0');
+  assert.equal((await request('/admin', expired)).status, 401);
+  const first = await login();
+  const second = await login();
+  api.roles = [];
+  assert.equal((await request('/admin/materials/1/dismiss', first, 'POST')).status, 403);
+  assert.equal((await request('/admin/materials', second)).status, 403);
+  api.status = 404;
+  assert.equal((await request('/admin/materials/1/dismiss', first, 'POST')).status, 403);
+  assert.equal((await request('/admin', second)).status, 401);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM admin_sessions').get().n, 0);
 });

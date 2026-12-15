@@ -81,7 +81,11 @@ async function discordIdentity(path, token) {
   }
   if (result.status === 401) return null;
   if (result.status === 403 || result.status === 404) throw new AdminError(403, '対象のDiscordサーバーのメンバーだけが利用できます。');
-  if (!result.ok) throw new AdminError(503, 'Discordからメンバー情報を取得できません。少し待ってから再試行してください。');
+  if (!result.ok) {
+    console.warn('Discord identity request failed', result.status);
+    if (result.status === 429) throw new AdminError(503, 'Discordへの確認が一時的に制限されています。少し待ってから再読み込みしてください。');
+    throw new AdminError(503, 'Discordからメンバー情報を取得できません。少し待ってから再試行してください。');
+  }
   return result.json();
 }
 
